@@ -46,6 +46,7 @@ flowchart LR
 ## 核心特性
 
 * **真正的零依赖**：纯 ESM 脚本，直接跑在 Node.js `>= 22` 上，无需安装任何 npm 包或浏览器驱动。
+* **动态模型探测与自动切换**：提供 `list_gemini_web_models` 动态探测当前账号网页端可用模型（如 `Auto`、`Hydrogen`、`Neon`、`Carbon`、`Pro`、`Flash`），并在 `ask_gemini_web` 中通过 `model` 参数按需切换——已选中时不重复点击，目标模型不可用或被限流灰掉时直接报错不静默降级。
 * **精准四态登录检测（防访客态误判）**：准确区分 `signed_in`（已登录账号）、`guest`（未登录但页面显示输入框和 `Sign in` 按钮）、`auth_wall`（跳转登录页）和 `captcha`（验证码拦截），绝不会在未登录访客态下白发请求。
 * **适配 Thinking 思考模型 + 高保真 Markdown 还原**：
   * 自动跳过 `<model-thoughts>` 思考过程块，只提取最终正文并等待完整生成。
@@ -92,11 +93,12 @@ node cli.mjs start-chrome
 
 系统会弹出一个使用独立用户目录（`~/.local/share/gemini-web-bot/chrome-profile`）的 Chrome 窗口并打开 `https://gemini.google.com/app`，**不影响你日常使用的 Chrome**。在里面手动登录一次你的 Google 账号即可，之后可以最小化放后台。
 
-### 3. 检查状态并做一次收发测试
+### 3. 检查状态、查看模型并做一次收发测试
 
 ```bash
 node cli.mjs status
-node cli.mjs ask "请用一句话打个招呼，并给出一个 2 行的 Python hello world 代码块。"
+node cli.mjs models
+node cli.mjs ask --model Carbon "请用一句话打个招呼，并给出一个 2 行的 Python hello world 代码块。"
 ```
 
 ---
@@ -139,9 +141,10 @@ node cli.mjs ask "请用一句话打个招呼，并给出一个 2 行的 Python 
 
 | 工具名 | 只读 | 说明 |
 |---|---|---|
-| `gemini_web_status` | 是 | 检查 `127.0.0.1:9222` CDP 连接、当前标签页 URL、`authState`（`signed_in` / `guest` / `auth_wall` / `captcha`）、生成状态与剩余冷却时间。 |
+| `gemini_web_status` | 是 | 检查 `127.0.0.1:9222` CDP 连接、当前标签页 URL、`authState`、`currentModel`（当前选中模型）、生成状态与剩余冷却时间。 |
+| `list_gemini_web_models` | 是 | 动态打开网页模型选择器，返回当前账号下所有可用模型/模式（含名称、描述、是否已选中、是否被禁用）。 |
 | `start_gemini_web_chrome` | 否 | 启动（或在 macOS 窗口被关后重开）独立调试版 Chrome 并打开 `https://gemini.google.com/app`。 |
-| `ask_gemini_web` | 否 | 向 Gemini 网页端发送 `prompt`（可选 `context_files`、`new_chat`、`timeout_sec`、`tab_id`）并等待返回完整 Markdown 回复。 |
+| `ask_gemini_web` | 否 | 向 Gemini 网页端发送 `prompt`（可选 `model`、`context_files`、`new_chat`、`timeout_sec`、`tab_id`）并等待返回完整 Markdown 回复。 |
 | `get_gemini_web_last_reply` | 是 | 不发新消息，直接读取当前 Gemini 标签页的最新一条 Markdown 回复（适合超长生成超时后补抓）。 |
 | `list_gemini_web_tabs` | 是 | 列出调试版 Chrome 中当前打开的所有 `gemini.google.com` 标签页。 |
 
@@ -149,9 +152,10 @@ node cli.mjs ask "请用一句话打个招呼，并给出一个 2 行的 Python 
 
 ```bash
 gemini-web-bot start-chrome                      # 拉起或恢复独立调试版 Chrome（127.0.0.1:9222）
-gemini-web-bot status                            # 检查 CDP 与登录态（区分已登录与访客态）
+gemini-web-bot status                            # 检查 CDP、登录态与当前选中模型
+gemini-web-bot models                            # 列出当前账号下所有可选模型/模式
 gemini-web-bot tabs                              # 列出当前打开的 Gemini 标签页
-gemini-web-bot ask <prompt> [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
+gemini-web-bot ask <prompt> [--model <name>] [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
 gemini-web-bot last                              # 读取当前页最新一条 Markdown 回复
 gemini-web-bot debug-dom                         # 网页改版时快速排查实时 DOM 选择器
 ```

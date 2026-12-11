@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-bot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency local MCP server & CLI that connects Mira, Claude Code, Cursor, or Antigravity to your signed-in Gemini Web session via loopback Chrome CDP — no HTTPS tunnel, no Developer Mode, no cookie scraping.",
   "type": "module",
   "license": "MIT",
@@ -19,7 +19,8 @@
   "scripts": {
     "test": "node --test test.mjs",
     "start:chrome": "node cli.mjs start-chrome",
-    "status": "node cli.mjs status"
+    "status": "node cli.mjs status",
+    "models": "node cli.mjs models"
   },
   "keywords": [
     "gemini",

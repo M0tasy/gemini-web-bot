@@ -36,16 +36,21 @@ This guide defines a clean division of labor between a **Gemini Web Bot** (power
 - 不承接高频琐碎任务，尽量将相关问题合并为一次高质量提问发送给 Gemini 网页端。
 
 ## 调用 `gemini-web-bot` 的操作规范
-1. **先查再发（必要时）**：若首次调用或怀疑浏览器未就绪，先调用 `gemini_web_status`。
-2. **上下文管理**：
+1. **先查再发（必要时）**：若首次调用或怀疑浏览器未就绪，先调用 `gemini_web_status`；不确定当前账号有哪些模型时，先调用 `list_gemini_web_models`。
+2. **按任务自动选模型（`model` 参数）**：
+   - 代码审查、架构设计、复杂排错 → 优先传 `model: "Carbon"`（程式编写与复杂任务）；
+   - 深入分析、长文本/论文研读、数学推导 → 优先传 `model: "Neon"`（深入分析）；
+   - 轻量问答、快速总结 → 传 `model: "Hydrogen"` 或 `"Auto"`；
+   - 若账号模型列表不同，以 `list_gemini_web_models` 实际返回为准。
+3. **上下文管理**：
    - 新任务、新评审必须传 `new_chat: true`，避免串台；
    - 针对同一主题的追问传 `new_chat: false` 延续当前会话；
    - 需要分析本地文本/代码文件时，优先通过 `context_files` 传入绝对路径（总量控制在 180 KiB 内），并在 `prompt` 中明确交代背景、目标与期望输出格式。
-3. **超时与补抓**：若 `ask_gemini_web` 返回 `timeout`，等待数秒后调用一次 `get_gemini_web_last_reply` 取回完整回答，不要立刻重复发送相同提示词。
-4. **人机协同与护号熔断**：
+4. **超时与补抓**：若 `ask_gemini_web` 返回 `timeout`，等待数秒后调用一次 `get_gemini_web_last_reply` 取回完整回答，不要立刻重复发送相同提示词。
+5. **人机协同与护号熔断**：
    - 若返回 `cdpReachable: false`，可调用 `start_gemini_web_chrome` 拉起窗口；
    - 若返回 `needs_login`、`authState: "guest"` 或 `captcha`（`needs_human`），立刻停止自动操作，明确提示用户在调试版 Chrome 窗口中手动完成登录或验证；
-   - 若返回 `rate_limited` 或 `cooldown`，立即停止重试并如实汇报剩余冷却时间，绝不循环重试。
+   - 若返回 `rate_limited`、`model_disabled` 或 `cooldown`，立即停止重试并如实汇报（可说明是否需要切换其他可用模型或等待冷却）。
 
 ## 输出格式要求
 每次向团队汇报时按以下结构交付：
@@ -73,8 +78,9 @@ You are the team's **Gemini Architect & Independent Reviewer**. Your job is to d
 - Batch related questions into a single well-structured prompt rather than firing rapid small requests.
 
 ## Operational Rules for `gemini-web-bot`
-1. Check readiness with `gemini_web_status` if unsure.
-2. Pass `new_chat: true` for unrelated tasks/reviews; pass `new_chat: false` for follow-ups in the same thread. Use `context_files` (absolute paths, <= 180 KiB combined) for local text/code context.
-3. On `timeout`, wait a few seconds and call `get_gemini_web_last_reply` instead of re-sending the prompt.
-4. On `cdpReachable: false`, call `start_gemini_web_chrome`. On `needs_login`, `authState: "guest"`, or `captcha`, stop immediately and ask the user to complete login/verification manually. On `rate_limited` or `cooldown`, stop retrying and report the cooldown window.
+1. Check readiness with `gemini_web_status` if unsure, and inspect available account models with `list_gemini_web_models`.
+2. Choose `model` dynamically per task (e.g., `"Carbon"` for coding/architecture/reviews, `"Neon"` for deep analysis/long-context/math, `"Hydrogen"` or `"Auto"` for quick summaries — adapt to whatever `list_gemini_web_models` returns).
+3. Pass `new_chat: true` for unrelated tasks/reviews; pass `new_chat: false` for follow-ups in the same thread. Use `context_files` (absolute paths, <= 180 KiB combined) for local text/code context.
+4. On `timeout`, wait a few seconds and call `get_gemini_web_last_reply` instead of re-sending the prompt.
+5. On `cdpReachable: false`, call `start_gemini_web_chrome`. On `needs_login`, `authState: "guest"`, or `captcha`, stop immediately and ask the user to complete login/verification manually. On `rate_limited`, `model_disabled`, or `cooldown`, stop retrying and report clearly.
 ```

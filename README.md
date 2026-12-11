@@ -46,6 +46,7 @@ flowchart LR
 ## Key Features
 
 - **Zero Dependencies**: Pure ESM running directly on Node.js `>= 22` (`WebSocket` + `fetch` built in).
+- **Dynamic Model Discovery & Switching**: Inspect available Gemini Web models/modes live via `list_gemini_web_models` (e.g., `Auto`, `Hydrogen`, `Neon`, `Carbon`, `Pro`, `Flash`) and pass `model` on `ask_gemini_web` — skips clicking if already selected, and fails closed if a requested model is unavailable or rate-limited.
 - **Accurate 4-State Auth Detection**: Distinguishes `signed_in`, `guest` (signed-out Gemini page where the input box is visible alongside a `Sign in` button), `auth_wall`, and `captcha` so you never accidentally burn prompts in Guest mode.
 - **Thinking-Model Safe & Clean Markdown Extraction**:
   - Skips `<model-thoughts>` reasoning blocks while waiting for the final answer.
@@ -92,11 +93,12 @@ node cli.mjs start-chrome
 
 An isolated Chrome window opens at `https://gemini.google.com/app` (profile stored in `~/.local/share/gemini-web-bot/chrome-profile`, completely separate from your main Chrome). **Sign in to your Google account once**, then you can minimize the window to the background.
 
-### 3. Verify readiness & send a test prompt
+### 3. Verify readiness, list models & send a test prompt
 
 ```bash
 node cli.mjs status
-node cli.mjs ask "Say hello in one sentence and show a 2-line Python example."
+node cli.mjs models
+node cli.mjs ask --model Carbon "Say hello in one sentence and show a 2-line Python example."
 ```
 
 ---
@@ -139,9 +141,10 @@ To set up a dedicated **Gemini Bot Assistant** in Mira Channels, see **[`docs/mi
 
 | Tool | Read-Only | Description |
 |---|---|---|
-| `gemini_web_status` | Yes | Checks CDP reachability (`127.0.0.1:9222`), active tab URL, `authState` (`signed_in` / `guest` / `auth_wall` / `captcha`), generation status, and cooldown timer. |
+| `gemini_web_status` | Yes | Checks CDP reachability (`127.0.0.1:9222`), active tab URL, `authState` (`signed_in` / `guest` / `auth_wall` / `captcha`), `currentModel`, generation status, and cooldown timer. |
+| `list_gemini_web_models` | Yes | Opens the live Gemini Web model picker menu and lists all available models/modes (`title`, `subtitle`, `selected`, `disabled`) for the current account. |
 | `start_gemini_web_chrome` | No | Launches (or restores a window for) the isolated debug Chrome at `https://gemini.google.com/app`. |
-| `ask_gemini_web` | No | Sends `prompt` (plus optional `context_files`, `new_chat`, `timeout_sec`, `tab_id`) to Gemini Web and returns the complete Markdown reply. |
+| `ask_gemini_web` | No | Sends `prompt` (plus optional `model`, `context_files`, `new_chat`, `timeout_sec`, `tab_id`) to Gemini Web and returns the complete Markdown reply. |
 | `get_gemini_web_last_reply` | Yes | Reads the latest Markdown reply from the active Gemini tab without sending a new prompt (handy if a very long answer timed out). |
 | `list_gemini_web_tabs` | Yes | Lists open `gemini.google.com` tabs in the debug Chrome. |
 
@@ -149,9 +152,10 @@ To set up a dedicated **Gemini Bot Assistant** in Mira Channels, see **[`docs/mi
 
 ```bash
 gemini-web-bot start-chrome                      # Launch/bring up isolated debug Chrome on 127.0.0.1:9222
-gemini-web-bot status                            # Inspect CDP & login status (signed_in vs guest)
+gemini-web-bot status                            # Inspect CDP, login status, and currently selected model
+gemini-web-bot models                            # List available Gemini Web models/modes on current account
 gemini-web-bot tabs                              # List open Gemini tabs
-gemini-web-bot ask <prompt> [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
+gemini-web-bot ask <prompt> [--model <name>] [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
 gemini-web-bot last                              # Print latest Markdown reply from active tab
 gemini-web-bot debug-dom                         # Inspect live DOM selectors if Gemini Web UI changes
 ```

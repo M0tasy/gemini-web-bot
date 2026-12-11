@@ -9,23 +9,39 @@ import {
   getLastReply,
   getStatus,
   listGeminiTabs,
+  listModels,
   startChrome,
 } from './gemini-web.mjs'
 
 export const SERVER_INFO = {
   name: 'gemini-web-bot',
-  version: '0.2.0',
+  version: '0.3.0',
 }
 
 export const TOOLS = [
   {
     name: 'gemini_web_status',
     description:
-      'Check whether the local debug Chrome (CDP 127.0.0.1:9222) and Gemini Web (gemini.google.com) session are running and signed into a Google account (distinguishes signed_in vs guest vs auth_wall).',
+      'Check whether the local debug Chrome (CDP 127.0.0.1:9222) and Gemini Web (gemini.google.com) session are running, signed into a Google account (signed_in vs guest vs auth_wall), and which Gemini model is currently selected.',
     annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'list_gemini_web_models',
+    description:
+      'Inspect the live Gemini Web model picker menu and list all available models/modes for the current signed-in account (e.g., Auto, Hydrogen, Neon, Carbon, Pro, Flash), including which one is currently selected or disabled.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab_id: {
+          type: 'string',
+          description: 'Optional CDP target tab ID from list_gemini_web_tabs.',
+        },
+      },
     },
   },
   {
@@ -50,6 +66,11 @@ export const TOOLS = [
         prompt: {
           type: 'string',
           description: 'The prompt, task, or review request to send to Gemini Web.',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Optional Gemini Web model/mode name to switch to before sending (e.g. "Carbon", "Neon", "Hydrogen", "Auto", or any name from list_gemini_web_models). Case-insensitive; fails closed if unavailable or disabled.',
         },
         context_files: {
           type: 'array',
@@ -109,6 +130,7 @@ function textResult(text, isError = false) {
 export function createMcpHandler(deps = {}) {
   const runners = {
     getStatus: deps.getStatus || getStatus,
+    listModels: deps.listModels || listModels,
     startChrome: deps.startChrome || startChrome,
     listGeminiTabs: deps.listGeminiTabs || listGeminiTabs,
     getLastReply: deps.getLastReply || getLastReply,
@@ -122,6 +144,11 @@ export function createMcpHandler(deps = {}) {
       case 'gemini_web_status': {
         const status = await runners.getStatus()
         return textResult(JSON.stringify(status, null, 2), !status.ok)
+      }
+
+      case 'list_gemini_web_models': {
+        const res = await runners.listModels({ tabId: args?.tab_id || null, signal })
+        return textResult(JSON.stringify(res, null, 2), !res.ok)
       }
 
       case 'start_gemini_web_chrome': {
@@ -144,6 +171,7 @@ export function createMcpHandler(deps = {}) {
       case 'ask_gemini_web': {
         const res = await runners.askGemini({
           prompt: args?.prompt,
+          model: args?.model || null,
           contextFiles: args?.context_files || [],
           newChat: Boolean(args?.new_chat),
           timeoutSec: args?.timeout_sec || 180,
@@ -153,7 +181,7 @@ export function createMcpHandler(deps = {}) {
         if (!res.ok) {
           return textResult(JSON.stringify(res, null, 2), true)
         }
-        const meta = `[Gemini Web | status=${res.status} | elapsed=${res.elapsedSec}s | url=${res.url}]\n\n`
+        const meta = `[Gemini Web | status=${res.status} | model=${res.model || 'unknown'} | elapsed=${res.elapsedSec}s | url=${res.url}]\n\n`
         return textResult(meta + res.reply)
       }
 

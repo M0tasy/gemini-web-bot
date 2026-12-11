@@ -634,9 +634,29 @@ export function inspectGeminiPage() {
     return { matchedSelector, count: items.length, items }
   }
 
+  const findModelPicker = () => {
+    const selectors = [
+      'button[data-test-id="bard-mode-menu-button"]',
+      'button[aria-label*="mode picker" i]',
+      'button[aria-label*="模式挑選器"]',
+      'button[aria-label*="模式选择器"]',
+      'button.input-area-switch',
+    ]
+    for (const sel of selectors) {
+      const el = document.querySelector(sel)
+      if (isVisible(el)) {
+        const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+        const aria = (el.getAttribute('aria-label') || '').trim()
+        return { selector: sel, label: text || aria || null, ariaLabel: aria }
+      }
+    }
+    return null
+  }
+
   const editor = findEditor()
   const sendBtn = findSendButton()
   const stopBtn = findStopButton()
+  const modelPicker = findModelPicker()
   const authState = detectAuthState(editor)
   const responses = getResponses()
   const lastResp = responses.items[responses.items.length - 1] || null
@@ -656,6 +676,8 @@ export function inspectGeminiPage() {
     needsLogin: authState === 'auth_wall' || authState === 'guest',
     needsHuman: authState === 'captcha' || authState === 'auth_wall' || authState === 'guest',
     rateLimited,
+    currentModel: modelPicker?.label || null,
+    modelPickerSelector: modelPicker?.selector || null,
     editorSelector: editor?.selector || null,
     hasDraft: Boolean(editor?.hasDraft),
     sendButton: sendBtn,
@@ -669,6 +691,333 @@ export function inspectGeminiPage() {
 }
 
 const PAGE_INSPECT_EXPR = `(${inspectGeminiPage.toString()})()`
+
+const AUTO_ALIASES = new Set(['auto', '自动', '自動', 'default'])
+
+function normalizeToken(s) {
+  return String(s || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+}
+
+export function matchesCurrentModelLabel(requestedModel, currentModel) {
+  const q = normalizeToken(requestedModel)
+  const cur = normalizeToken(currentModel)
+  if (!q || !cur) return false
+  if (q === cur) return true
+  if (AUTO_ALIASES.has(q) && AUTO_ALIASES.has(cur)) return true
+  // e.g. requested "4 neon" vs current button label "Neon", or "gemini 4 carbon" vs "Carbon"
+  const curEscaped = cur.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (cur.length >= 3 && new RegExp(`(^|[\\s\\-_.])${curEscaped}($|[\\s\\-_.])`, 'i').test(q)) {
+    return true
+  }
+  return false
+}
+
+export function matchModelOption(requestedModel, options = []) {
+  const q = normalizeToken(requestedModel)
+  if (!q || !Array.isArray(options) || options.length === 0) {
+    return { matched: null, disabled: false }
+  }
+
+  const normalized = options.map((opt) => {
+    const title = normalizeToken(opt.title)
+    const subtitle = normalizeToken(opt.subtitle)
+    const label = normalizeToken(opt.label)
+    const combined = `${title} ${subtitle}`.trim()
+    // Strip leading version digits like "4 " or "3.1 " for short-name exact checks
+    const shortSubtitle = subtitle.replace(/^(gemini\s*)?\d+(?:\.\d+)?\s+/i, '').trim()
+    const shortTitle = title.replace(/^(gemini\s*)?\d+(?:\.\d+)?\s+/i, '').trim()
+    return { opt, title, subtitle, label, combined, shortSubtitle, shortTitle }
+  })
+
+  // 1. Exact match on title / subtitle / short name / Auto bilingual alias
+  let hit = normalized.find(
+    (x) =>
+      x.title === q ||
+      x.subtitle === q ||
+      x.shortSubtitle === q ||
+      x.shortTitle === q ||
+      x.label === q ||
+      (AUTO_ALIASES.has(q) && (AUTO_ALIASES.has(x.title) || AUTO_ALIASES.has(x.subtitle)))
+  )
+
+  // 2. Word-boundary match (e.g. "carbon" inside "4 carbon", "2.5 pro" inside "gemini 2.5 pro")
+  if (!hit) {
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(`(^|[\\s\\-_./])${escaped}($|[\\s\\-_./])`, 'i')
+    hit = normalized.find((x) => re.test(x.subtitle) || re.test(x.title))
+  }
+
+  // 3. Substring fallback across title + subtitle (supports CJK descriptions like "深入分析", "程式編寫")
+  if (!hit) {
+    hit = normalized.find((x) => x.combined.includes(q))
+  }
+
+  if (!hit) return { matched: null, disabled: false }
+  return { matched: hit.opt, disabled: Boolean(hit.opt.disabled) }
+}
+
+async function pressEscape(cdp) {
+  await cdp
+    .send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    })
+    .catch(() => {})
+  await cdp
+    .send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    })
+    .catch(() => {})
+}
+
+async function openAndReadModelOptions(cdp, signal = null) {
+  const opened = await cdp.eval(
+    `(() => {
+      const selectors = [
+        'button[data-test-id="bard-mode-menu-button"]',
+        'button[aria-label*="mode picker" i]',
+        'button[aria-label*="模式挑選器"]',
+        'button[aria-label*="模式选择器"]',
+        'button.input-area-switch'
+      ];
+      for (const sel of selectors) {
+        const btn = document.querySelector(sel);
+        if (!btn) continue;
+        const r = btn.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && !btn.disabled) {
+          btn.click();
+          return { ok: true, selector: sel };
+        }
+      }
+      return { ok: false };
+    })()`,
+    { userGesture: true }
+  )
+
+  if (!opened?.ok) {
+    return { ok: false, options: [], error: 'Model picker button was not found on the page.' }
+  }
+
+  const deadline = Date.now() + 2500
+  let options = []
+  while (Date.now() < deadline) {
+    await sleep(200, signal)
+    options = await cdp.eval(`(() => {
+      const selectors = [
+        '[role="menuitemradio"][data-test-id^="bard-mode-option-"]',
+        '[data-test-id^="bard-mode-option-"]',
+        '[role="menuitemradio"]'
+      ];
+      let found = [];
+      for (const sel of selectors) {
+        const els = Array.from(document.querySelectorAll(sel)).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        if (els.length > 0) {
+          found = els;
+          break;
+        }
+      }
+      return found.map((el, index) => {
+        const lines = (el.innerText || el.textContent || '')
+          .split(/\\r?\\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const title = lines[0] || '';
+        const subtitle = lines.slice(1).join(' — ');
+        const label = subtitle ? (title + ' (' + subtitle + ')') : title;
+        return {
+          index,
+          testId: el.getAttribute('data-test-id') || null,
+          title,
+          subtitle,
+          label,
+          selected: el.getAttribute('aria-checked') === 'true',
+          disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+        };
+      });
+    })()`)
+    if (Array.isArray(options) && options.length > 0) break
+  }
+
+  return { ok: options.length > 0, options }
+}
+
+async function selectModelInTab(cdp, requestedModel, currentModel, signal = null) {
+  if (!requestedModel || !String(requestedModel).trim()) {
+    return { ok: true, switched: false, selectedModel: currentModel || null }
+  }
+
+  if (matchesCurrentModelLabel(requestedModel, currentModel)) {
+    return { ok: true, switched: false, selectedModel: currentModel }
+  }
+
+  const menu = await openAndReadModelOptions(cdp, signal)
+  if (!menu.ok) {
+    await pressEscape(cdp)
+    return {
+      ok: false,
+      status: 'model_picker_unavailable',
+      message: menu.error || 'Could not open Gemini model picker menu.',
+    }
+  }
+
+  const { matched, disabled } = matchModelOption(requestedModel, menu.options)
+  if (!matched) {
+    await pressEscape(cdp)
+    return {
+      ok: false,
+      status: 'model_not_found',
+      requestedModel,
+      availableModels: menu.options.map((o) => ({
+        title: o.title,
+        subtitle: o.subtitle,
+        selected: o.selected,
+        disabled: o.disabled,
+      })),
+      message: `Model "${requestedModel}" was not found in Gemini Web's model menu.`,
+    }
+  }
+
+  if (disabled) {
+    await pressEscape(cdp)
+    return {
+      ok: false,
+      status: 'model_disabled',
+      requestedModel,
+      matchedModel: matched.label,
+      availableModels: menu.options.map((o) => ({
+        title: o.title,
+        subtitle: o.subtitle,
+        selected: o.selected,
+        disabled: o.disabled,
+      })),
+      message: `Model "${matched.label}" is currently disabled (likely rate-limited or unavailable on this account).`,
+    }
+  }
+
+  if (matched.selected) {
+    await pressEscape(cdp)
+    return {
+      ok: true,
+      switched: false,
+      selectedModel: currentModel || matched.subtitle || matched.title,
+    }
+  }
+
+  const clickRes = await cdp.eval(
+    `((targetTestId, targetIndex) => {
+      if (targetTestId) {
+        const byId = document.querySelector('[data-test-id="' + targetTestId.replace(/"/g, '\\\\"') + '"]');
+        if (byId) {
+          byId.click();
+          return { clicked: true, via: 'testId' };
+        }
+      }
+      const radios = Array.from(document.querySelectorAll('[role="menuitemradio"]')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (radios[targetIndex]) {
+        radios[targetIndex].click();
+        return { clicked: true, via: 'index' };
+      }
+      return { clicked: false };
+    })(${JSON.stringify(matched.testId)}, ${JSON.stringify(matched.index)})`,
+    { userGesture: true }
+  )
+
+  if (!clickRes?.clicked) {
+    await pressEscape(cdp)
+    return {
+      ok: false,
+      status: 'model_switch_failed',
+      message: `Found model "${matched.label}", but clicking it failed.`,
+    }
+  }
+
+  // Wait up to 2.5s for picker button text to reflect the switch
+  const deadline = Date.now() + 2500
+  let updatedModel = currentModel
+  while (Date.now() < deadline) {
+    await sleep(200, signal)
+    const st = await cdp.eval(PAGE_INSPECT_EXPR)
+    updatedModel = st.currentModel
+    if (
+      updatedModel &&
+      (updatedModel !== currentModel || matchesCurrentModelLabel(requestedModel, updatedModel))
+    ) {
+      break
+    }
+  }
+
+  return {
+    ok: true,
+    switched: true,
+    previousModel: currentModel || null,
+    selectedModel: updatedModel || matched.subtitle || matched.title,
+    matchedLabel: matched.label,
+  }
+}
+
+export async function listModels({ port = DEFAULT_CDP_PORT, tabId = null, signal = null } = {}) {
+  return withLock(
+    async () => {
+      try {
+        await getCdpVersion(port)
+      } catch {
+        throw new Error(
+          `Chrome CDP is not running on 127.0.0.1:${port}. Call start_gemini_web_chrome (or run "gemini-web-bot start-chrome") first.`
+        )
+      }
+
+      const target = await resolveGeminiTab({ port, tabId, autoOpen: true })
+      const cdp = new CdpSession(target.wsUrl)
+      try {
+        await cdp.connect()
+        const state = await waitForReadyState(cdp, 10000, signal)
+        if (!state.editorSelector) {
+          return {
+            ok: false,
+            authState: state.authState,
+            currentModel: state.currentModel,
+            models: [],
+            message: 'Gemini chat page is not ready (sign in first).',
+          }
+        }
+        const menu = await openAndReadModelOptions(cdp, signal)
+        await pressEscape(cdp)
+        return {
+          ok: menu.ok,
+          authState: state.authState,
+          url: state.url,
+          currentModel: state.currentModel,
+          models: menu.options.map((o) => ({
+            title: o.title,
+            subtitle: o.subtitle,
+            label: o.label,
+            selected: o.selected,
+            disabled: o.disabled,
+          })),
+        }
+      } finally {
+        cdp.close()
+      }
+    },
+    { signal }
+  )
+}
 
 export async function getStatus(port = DEFAULT_CDP_PORT) {
   let version
@@ -720,6 +1069,7 @@ export async function getStatus(port = DEFAULT_CDP_PORT) {
       authState: state.authState,
       loggedIn: state.loggedIn,
       needsLogin: state.needsLogin,
+      currentModel: state.currentModel,
       isGenerating: state.isGenerating,
       responseCount: state.responseCount,
       cooldownRemainingSec,
@@ -880,6 +1230,7 @@ async function openFreshChatInTab(cdp, signal = null) {
 export async function askGemini({
   prompt,
   contextFiles = [],
+  model = null,
   newChat = false,
   allowGuest = false,
   timeoutSec = 180,
@@ -978,6 +1329,25 @@ export async function askGemini({
             url: state.url,
             message:
               'Gemini Web is currently generating a response in this tab. Wait for it to finish or pass new_chat=true.',
+          }
+        }
+
+        // Optional model switch (runs after newChat navigation so the requested model sticks)
+        let activeModel = state.currentModel
+        if (model && String(model).trim()) {
+          const sw = await selectModelInTab(cdp, String(model).trim(), state.currentModel, signal)
+          if (!sw.ok) {
+            return {
+              ok: false,
+              ...sw,
+              url: state.url,
+            }
+          }
+          activeModel = sw.selectedModel || activeModel
+          if (sw.switched) {
+            await sleep(250, signal)
+            state = await cdp.eval(PAGE_INSPECT_EXPR)
+            activeModel = state.currentModel || activeModel
           }
         }
 
@@ -1140,6 +1510,7 @@ export async function askGemini({
                   return {
                     ok: true,
                     status: cur.rateLimited ? 'rate_limited' : 'done',
+                    model: cur.currentModel || activeModel || null,
                     url: cur.url,
                     title: cur.title,
                     elapsedSec: Number(((Date.now() - startTime) / 1000).toFixed(1)),

@@ -3,7 +3,12 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { buildPromptWithContext, isSensitiveFilePath } from './gemini-web.mjs'
+import {
+  buildPromptWithContext,
+  isSensitiveFilePath,
+  matchModelOption,
+  matchesCurrentModelLabel,
+} from './gemini-web.mjs'
 import { TOOLS, createMcpHandler } from './mcp-server.mjs'
 
 test('isSensitiveFilePath blocks secrets, keys, .env, and credentials', () => {
@@ -41,12 +46,51 @@ test('buildPromptWithContext inlines text files and rejects sensitive or binary 
   }
 })
 
-test('MCP handler supports initialize, tools/list, JSON-RPC batch, and notifications/cancelled', async () => {
+test('matchesCurrentModelLabel and matchModelOption match English, CJK, and disabled models cleanly', () => {
+  assert.equal(matchesCurrentModelLabel('Neon', 'Neon'), true)
+  assert.equal(matchesCurrentModelLabel('4 neon', 'Neon'), true)
+  assert.equal(matchesCurrentModelLabel('auto', '自動'), true)
+  assert.equal(matchesCurrentModelLabel('Carbon', 'Neon'), false)
+
+  const options = [
+    { index: 0, testId: 'opt-auto', title: '自動', subtitle: '根據需求調整回覆', label: '自動 (根據需求調整回覆)', selected: false, disabled: false },
+    { index: 1, testId: 'opt-h', title: '全天候貼心協助', subtitle: '4 Hydrogen', label: '全天候貼心協助 (4 Hydrogen)', selected: false, disabled: false },
+    { index: 2, testId: 'opt-n', title: '深入分析', subtitle: '4 Neon', label: '深入分析 (4 Neon)', selected: true, disabled: false },
+    { index: 3, testId: 'opt-c', title: '程式編寫與複雜任務', subtitle: '4 Carbon', label: '程式編寫與複雜任務 (4 Carbon)', selected: false, disabled: false },
+    { index: 4, testId: 'opt-x', title: 'Deep Think', subtitle: '4 Ultra', label: 'Deep Think (4 Ultra)', selected: false, disabled: true },
+  ]
+
+  assert.equal(matchModelOption('carbon', options).matched?.testId, 'opt-c')
+  assert.equal(matchModelOption('4 Carbon', options).matched?.testId, 'opt-c')
+  assert.equal(matchModelOption('Hydrogen', options).matched?.testId, 'opt-h')
+  assert.equal(matchModelOption('auto', options).matched?.testId, 'opt-auto')
+  assert.equal(matchModelOption('深入分析', options).matched?.testId, 'opt-n')
+  assert.equal(matchModelOption('Ultra', options).disabled, true)
+  assert.equal(matchModelOption('nonexistent-model', options).matched, null)
+})
+
+test('MCP handler supports initialize, tools/list, list_gemini_web_models, model arg, batch, and cancellation', async () => {
   let receivedSignal = null
+  let receivedModel = null
   const handle = createMcpHandler({
-    getStatus: async () => ({ ok: true, cdpReachable: true, authState: 'signed_in', loggedIn: true }),
-    askGemini: async ({ prompt, signal }) => {
+    getStatus: async () => ({
+      ok: true,
+      cdpReachable: true,
+      authState: 'signed_in',
+      loggedIn: true,
+      currentModel: 'Neon',
+    }),
+    listModels: async () => ({
+      ok: true,
+      currentModel: 'Neon',
+      models: [
+        { title: '深入分析', subtitle: '4 Neon', label: '深入分析 (4 Neon)', selected: true, disabled: false },
+        { title: '程式編寫與複雜任務', subtitle: '4 Carbon', label: '程式編寫與複雜任務 (4 Carbon)', selected: false, disabled: false },
+      ],
+    }),
+    askGemini: async ({ prompt, model, signal }) => {
       receivedSignal = signal
+      receivedModel = model
       await new Promise((resolve, reject) => {
         const t = setTimeout(resolve, 5000)
         signal.addEventListener(
@@ -58,7 +102,14 @@ test('MCP handler supports initialize, tools/list, JSON-RPC batch, and notificat
           { once: true }
         )
       })
-      return { ok: true, status: 'done', elapsedSec: 0.1, url: 'https://gemini.google.com/app', reply: prompt }
+      return {
+        ok: true,
+        status: 'done',
+        model: model || 'Neon',
+        elapsedSec: 0.1,
+        url: 'https://gemini.google.com/app',
+        reply: prompt,
+      }
     },
   })
 
@@ -69,27 +120,31 @@ test('MCP handler supports initialize, tools/list, JSON-RPC batch, and notificat
     params: { protocolVersion: '2024-11-05' },
   })
   assert.equal(initRes.result.serverInfo.name, 'gemini-web-bot')
+  assert.equal(initRes.result.serverInfo.version, '0.3.0')
 
   // Batch request support (used by Mira's gemini-schema.cjs wrapper)
   const batchRes = await handle([
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'gemini_web_status', arguments: {} } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_gemini_web_models', arguments: {} } },
   ])
   assert.equal(Array.isArray(batchRes), true)
-  assert.equal(batchRes.length, 2)
+  assert.equal(batchRes.length, 3)
   assert.equal(batchRes[0].result.tools.length, TOOLS.length)
-  assert.match(batchRes[1].result.content[0].text, /"authState": "signed_in"/)
+  assert.match(batchRes[1].result.content[0].text, /"currentModel": "Neon"/)
+  assert.match(batchRes[2].result.content[0].text, /4 Carbon/)
 
-  // In-flight cancellation via notifications/cancelled
+  // In-flight cancellation via notifications/cancelled + model propagation
   const callPromise = handle({
     jsonrpc: '2.0',
     id: 99,
     method: 'tools/call',
-    params: { name: 'ask_gemini_web', arguments: { prompt: 'Long task' } },
+    params: { name: 'ask_gemini_web', arguments: { prompt: 'Long task', model: 'Carbon' } },
   })
   await new Promise((r) => setTimeout(r, 30))
   assert.ok(receivedSignal)
+  assert.equal(receivedModel, 'Carbon')
   await handle({
     jsonrpc: '2.0',
     method: 'notifications/cancelled',
