@@ -1,0 +1,11 @@
+# Runtime browser profile & local state (NEVER commit user session data)
+chrome-profile/
+active.lock
+safety-state.json
+
+# OS & Node artifacts
+.DS_Store
+node_modules/
+*.log
+.env
+.env.*

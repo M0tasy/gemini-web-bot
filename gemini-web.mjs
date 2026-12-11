@@ -1,0 +1,1182 @@
+// Gemini Web automation over loopback Chrome DevTools Protocol (CDP).
+// Zero external dependencies; requires Node 22+ and genuine local Google Chrome.
+
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import {
+  CDP_HOST,
+  CdpSession,
+  DEFAULT_CDP_PORT,
+  activateTab,
+  createTab,
+  getCdpVersion,
+  listTargets,
+} from './cdp.mjs'
+
+export const DATA_DIR = join(homedir(), '.local', 'share', 'gemini-web-bot')
+export const CHROME_PROFILE_DIR = join(DATA_DIR, 'chrome-profile')
+const LOCK_PATH = join(DATA_DIR, 'active.lock')
+const SAFETY_STATE_PATH = join(DATA_DIR, 'safety-state.json')
+const GEMINI_APP_URL = 'https://gemini.google.com/app'
+const MAX_TOTAL_CONTEXT_BYTES = 180 * 1024 // 180 KiB cap for inlined context_files
+
+// Anti-abuse / account-safety pacing constants
+const MIN_REQUEST_INTERVAL_MS = 4000
+const RATE_LIMIT_COOLDOWN_MS = 120 * 1000
+const CAPTCHA_COOLDOWN_MS = 60 * 1000
+
+const SENSITIVE_PATH_PATTERNS = [
+  /(^|[\\/])\.env($|\.)/i,
+  /(^|[\\/])\.(ssh|aws|gnupg|kube)([\\/]|$)/i,
+  /\.(pem|key|p12|pfx|jks|keystore|kdbx)$/i,
+  /(^|[\\/])id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/i,
+  /(^|[\\/])(oauth_creds|credentials|client_secret|account-bindings|setting)\.json$/i,
+  /(^|[\\/])secret\.key$/i,
+  /(^|[\\/])cookies(\.sqlite|\.txt)?$/i,
+]
+
+export function isSensitiveFilePath(filePath) {
+  const normalized = String(filePath || '')
+  return SENSITIVE_PATH_PATTERNS.some((re) => re.test(normalized))
+}
+
+function sleep(ms, signal = null) {
+  if (signal?.aborted) return Promise.reject(new Error('Request cancelled'))
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolvePromise()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      rejectPromise(new Error('Request cancelled'))
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function readSafetyState() {
+  try {
+    const raw = await readFile(SAFETY_STATE_PATH, 'utf8')
+    return JSON.parse(raw) || {}
+  } catch {
+    return {}
+  }
+}
+
+async function writeSafetyState(patch) {
+  await mkdir(DATA_DIR, { recursive: true })
+  const cur = await readSafetyState()
+  const next = { ...cur, ...patch }
+  await writeFile(SAFETY_STATE_PATH, JSON.stringify(next, null, 2), { mode: 0o600 })
+  return next
+}
+
+async function withLock(fn, { waitTimeoutMs = 120000, signal = null } = {}) {
+  await mkdir(DATA_DIR, { recursive: true })
+  const deadline = Date.now() + waitTimeoutMs
+  let acquired = false
+
+  while (!acquired) {
+    if (signal?.aborted) throw new Error('Request cancelled')
+    try {
+      const fh = await open(LOCK_PATH, 'wx', 0o600)
+      await fh.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }), 'utf8')
+      await fh.close()
+      acquired = true
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+      try {
+        const raw = await readFile(LOCK_PATH, 'utf8')
+        const parsed = JSON.parse(raw)
+        const ageMs = Date.now() - (parsed?.startedAt || 0)
+        if (!isPidAlive(parsed?.pid) || ageMs > 10 * 60 * 1000) {
+          await unlink(LOCK_PATH).catch(() => {})
+          continue
+        }
+      } catch {
+        try {
+          const st = await stat(LOCK_PATH)
+          if (Date.now() - st.mtimeMs > 10 * 60 * 1000) {
+            await unlink(LOCK_PATH).catch(() => {})
+            continue
+          }
+        } catch {}
+      }
+
+      if (Date.now() > deadline) {
+        throw new Error('Timed out waiting for another gemini-web-bot request to finish.')
+      }
+      await sleep(400, signal)
+    }
+  }
+
+  try {
+    return await fn()
+  } finally {
+    await unlink(LOCK_PATH).catch(() => {})
+  }
+}
+
+export function findChromeBinary() {
+  const envBin = process.env.GEMINI_CHROME_BIN || process.env.CHROME_BIN
+  if (envBin && existsSync(envBin)) return envBin
+
+  const candidates =
+    process.platform === 'darwin'
+      ? [
+          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+          '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+          '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        ]
+      : process.platform === 'win32'
+        ? [
+            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+            join(homedir(), 'AppData', 'Local', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          ]
+        : [
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/brave-browser',
+          ]
+
+  for (const c of candidates) {
+    if (existsSync(c)) return c
+  }
+  return null
+}
+
+export async function startChrome(port = DEFAULT_CDP_PORT) {
+  try {
+    const version = await getCdpVersion(port)
+    // On macOS, Chrome may remain running in the Dock with zero open windows.
+    // Ensure at least one Gemini tab is open and visible when startChrome is explicitly called.
+    let tabs = await listGeminiTabs(port)
+    let openedNewTab = false
+    if (tabs.length === 0) {
+      const created = await createTab(GEMINI_APP_URL, port)
+      if (created?.id) await activateTab(created.id, port).catch(() => {})
+      await sleep(800)
+      tabs = await listGeminiTabs(port)
+      openedNewTab = true
+    } else {
+      await activateTab(tabs[0].id, port).catch(() => {})
+    }
+    return {
+      alreadyRunning: true,
+      openedNewTab,
+      geminiTabCount: tabs.length,
+      port,
+      browser: version.Browser,
+      profileDir: CHROME_PROFILE_DIR,
+    }
+  } catch {}
+
+  const bin = findChromeBinary()
+  if (!bin) {
+    throw new Error('Could not find Google Chrome/Chromium. Set GEMINI_CHROME_BIN to your browser binary path.')
+  }
+
+  await mkdir(CHROME_PROFILE_DIR, { recursive: true, mode: 0o700 })
+  // Deliberately NO --enable-automation flag (keeps navigator.webdriver === false).
+  // Strictly bind CDP to 127.0.0.1 and disable background occlusion throttling so Gemini streams while minimized.
+  const args = [
+    `--remote-debugging-address=${CDP_HOST}`,
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${CHROME_PROFILE_DIR}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-background-timer-throttling',
+    GEMINI_APP_URL,
+  ]
+
+  const child = spawn(bin, args, {
+    detached: true,
+    stdio: 'ignore',
+  })
+  child.unref()
+
+  const deadline = Date.now() + 10000
+  while (Date.now() < deadline) {
+    await sleep(300)
+    try {
+      const version = await getCdpVersion(port)
+      return {
+        alreadyRunning: false,
+        started: true,
+        pid: child.pid,
+        port,
+        browser: version.Browser,
+        profileDir: CHROME_PROFILE_DIR,
+      }
+    } catch {}
+  }
+  throw new Error(`Launched Chrome (pid ${child.pid}), but CDP port ${port} did not respond within 10s.`)
+}
+
+export async function listGeminiTabs(port = DEFAULT_CDP_PORT) {
+  const targets = await listTargets(port)
+  return targets
+    .filter(
+      (t) =>
+        t.type === 'page' &&
+        typeof t.url === 'string' &&
+        (t.url.includes('gemini.google.com') || t.url.includes('accounts.google.com'))
+    )
+    .map((t) => ({
+      id: t.id,
+      title: t.title,
+      url: t.url,
+      wsUrl: t.webSocketDebuggerUrl,
+    }))
+}
+
+async function resolveGeminiTab({ port = DEFAULT_CDP_PORT, tabId = null, autoOpen = true } = {}) {
+  const tabs = await listGeminiTabs(port)
+  if (tabId) {
+    const found = tabs.find((t) => t.id === tabId)
+    if (!found) throw new Error(`Gemini tab ${tabId} not found.`)
+    return found
+  }
+  const appTab =
+    tabs.find((t) => t.url.includes('gemini.google.com/app')) ||
+    tabs.find((t) => t.url.includes('gemini.google.com')) ||
+    tabs[0]
+  if (appTab) return appTab
+
+  if (!autoOpen) return null
+  const created = await createTab(GEMINI_APP_URL, port)
+  await sleep(1500)
+  const refreshed = await listGeminiTabs(port)
+  return (
+    refreshed.find((t) => t.id === created.id) ||
+    refreshed[0] || {
+      id: created.id,
+      title: created.title,
+      url: created.url,
+      wsUrl: created.webSocketDebuggerUrl,
+    }
+  )
+}
+
+// Pure browser-side DOM inspector & Markdown serializer.
+// Exported so unit tests can run it directly against mock/JSDOM-like nodes.
+export function inspectGeminiPage() {
+  const url = location.href
+  const title = document.title
+  const host = location.hostname
+  const pathname = location.pathname || ''
+  const readyState = document.readyState
+
+  const isVisible = (el) => {
+    if (!el) return false
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false
+    const rect = el.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+
+  const findEditor = () => {
+    const selectors = [
+      'rich-textarea .ql-editor[contenteditable="true"]',
+      'div.ql-editor[contenteditable="true"]',
+      'rich-textarea [contenteditable="true"]',
+      'div[role="textbox"][contenteditable="true"]',
+      '[role="textbox"][contenteditable="true"]',
+      'textarea[placeholder]',
+    ]
+    for (const sel of selectors) {
+      const el = document.querySelector(sel)
+      if (isVisible(el)) {
+        const text = (el.innerText || el.value || '').trim()
+        return { el, selector: sel, hasDraft: text.length > 0 }
+      }
+    }
+    return null
+  }
+
+  const findSendButton = () => {
+    const selectors = [
+      'button[data-test-id="send-button"]',
+      'button.send-button',
+      'button[aria-label="Send message"]',
+      'button[aria-label="Send"]',
+      'button[aria-label*="发送"]',
+      'button[aria-label*="Send" i]',
+      'button[mattooltip*="Send" i]',
+      'button[mattooltip*="发送"]',
+    ]
+    for (const sel of selectors) {
+      const els = document.querySelectorAll(sel)
+      for (const el of els) {
+        if (isVisible(el)) {
+          const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true'
+          return { selector: sel, disabled, ariaLabel: el.getAttribute('aria-label') || '' }
+        }
+      }
+    }
+    return null
+  }
+
+  const findStopButton = () => {
+    const selectors = [
+      'button[data-test-id="stop-button"]',
+      'button[aria-label="Stop response"]',
+      'button.stop-button',
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="停止"]',
+      'button[mattooltip*="Stop" i]',
+      'button[mattooltip*="停止"]',
+      'mat-icon[fonticon="stop"]',
+      'mat-icon[data-mat-icon-name="stop"]',
+    ]
+    for (const sel of selectors) {
+      const els = document.querySelectorAll(sel)
+      for (const el of els) {
+        const btn = el.closest('button') || el
+        if (isVisible(btn)) {
+          const label = (btn.getAttribute('aria-label') || btn.textContent || '').toLowerCase()
+          if (
+            !label.includes('record') &&
+            !label.includes('voice') &&
+            !label.includes('dictat') &&
+            !label.includes('录音') &&
+            !label.includes('语音')
+          ) {
+            return { selector: sel, ariaLabel: btn.getAttribute('aria-label') || '' }
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  const detectAuthState = (editorObj) => {
+    const bodySample = (document.body?.innerText || '').slice(0, 1500)
+    // 1. CAPTCHA / Google sorry wall
+    const hasCaptchaFrame = Boolean(
+      document.querySelector('iframe[src*="recaptcha"], .g-recaptcha, #captcha-form')
+    )
+    if (
+      pathname.startsWith('/sorry') ||
+      hasCaptchaFrame ||
+      /unusual traffic from your computer|检测到您的计算机网络中存在异常流量/i.test(bodySample)
+    ) {
+      return 'captcha'
+    }
+
+    // 2. Google accounts sign-in page
+    if (host.includes('accounts.google.com') || /ServiceLogin|InteractiveLogin/i.test(url)) {
+      return 'auth_wall'
+    }
+
+    // 3. Check for signed-in Google Account indicators vs top-bar "Sign in" CTA (Guest mode)
+    const accountIndicator = document.querySelector(
+      'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"], a[aria-label*="Google 帳戶"], button[aria-label*="Google 帳戶"], a[href*="SignOutOptions"], img[src*="googleusercontent.com/ogw/"], img[src*="lh3.googleusercontent.com/a/"], a.gb_B[aria-label], [data-test-id="conversation"]'
+    )
+    const signInCandidates = Array.from(
+      document.querySelectorAll(
+        'a[href*="/signin"], a[href*="ServiceLogin"], a[href*="InteractiveLogin"], a[href*="accounts.google.com"], button, [role="button"]'
+      )
+    )
+    const hasVisibleSignInCta = signInCandidates.some((el) => {
+      if (!isVisible(el)) return false
+      const href = el.getAttribute('href') || ''
+      if (/\/signin|ServiceLogin|InteractiveLogin/i.test(href)) return true
+      const txt = (el.innerText || el.textContent || '').trim()
+      const aria = (el.getAttribute('aria-label') || '').trim()
+      return /^(sign in|登录|登入)$/i.test(txt) || /^(sign in|登录|登入)$/i.test(aria)
+    })
+
+    if (hasVisibleSignInCta && !isVisible(accountIndicator)) {
+      return editorObj ? 'guest' : 'auth_wall'
+    }
+
+    if (!editorObj) {
+      if (/sign in|登录|登入/i.test(bodySample)) return 'auth_wall'
+      return 'loading'
+    }
+
+    // While page just opened (<3.5s), wait for either account indicator or Sign-in CTA to hydrate
+    if (!accountIndicator && typeof performance !== 'undefined' && performance.now() < 3500) {
+      return 'loading'
+    }
+
+    return 'signed_in'
+  }
+
+  // Layout-independent DOM -> Markdown serializer (avoids detached innerText newline-loss bug)
+  const SKIP_TAGS = new Set([
+    'MODEL-THOUGHTS',
+    'BUTTON',
+    'MAT-ICON',
+    'SCRIPT',
+    'STYLE',
+    'SVG',
+    'NOSCRIPT',
+    'MESSAGE-ACTIONS',
+  ])
+
+  const shouldSkipElement = (el) => {
+    if (SKIP_TAGS.has(el.tagName)) return true
+    if (el.getAttribute('aria-hidden') === 'true') return true
+    const testId = el.getAttribute('data-test-id') || ''
+    if (testId.includes('thought')) return true
+    const cls = typeof el.className === 'string' ? el.className : ''
+    if (
+      /\b(thoughts-container|model-thoughts|code-block-decoration|response-footer|citation-marker|source-footnote)\b/.test(
+        cls
+      )
+    ) {
+      return true
+    }
+    return false
+  }
+
+  const serializeTable = (tableEl) => {
+    const rows = Array.from(tableEl.querySelectorAll('tr'))
+    if (!rows.length) return ''
+    const matrix = rows.map((tr) =>
+      Array.from(tr.querySelectorAll('th, td')).map((cell) =>
+        serializeChildren(cell).replace(/\s*\n+\s*/g, ' ').replace(/\|/g, '\\|').trim()
+      )
+    )
+    const colCount = Math.max(0, ...matrix.map((r) => r.length))
+    if (colCount === 0) return ''
+    const lines = []
+    matrix.forEach((row, idx) => {
+      while (row.length < colCount) row.push('')
+      lines.push('| ' + row.join(' | ') + ' |')
+      if (idx === 0) {
+        lines.push('| ' + Array(colCount).fill('---').join(' | ') + ' |')
+      }
+    })
+    return '\n\n' + lines.join('\n') + '\n\n'
+  }
+
+  function serializeNode(node) {
+    if (!node) return ''
+    if (node.nodeType === 3) {
+      // Text node
+      return node.nodeValue || ''
+    }
+    if (node.nodeType !== 1) return ''
+    const el = node
+    if (shouldSkipElement(el)) return ''
+
+    const tag = el.tagName
+    if (tag === 'BR') return '\n'
+    if (tag === 'HR') return '\n\n---\n\n'
+    if (tag === 'TABLE') return serializeTable(el)
+
+    if (tag === 'PRE') {
+      const codeEl = el.querySelector('code')
+      const cls = (codeEl?.className || el.className || '')
+      const langMatch = String(cls).match(/language-([a-zA-Z0-9_+#.-]+)/)
+      const lang = langMatch ? langMatch[1] : ''
+      const rawCode = (codeEl ? codeEl.textContent : el.textContent) || ''
+      return '\n\n```' + lang + '\n' + rawCode.replace(/\r\n/g, '\n').replace(/\n$/, '') + '\n```\n\n'
+    }
+
+    if (tag === 'CODE') {
+      const txt = (el.textContent || '').replace(/\r\n/g, '\n')
+      return txt.includes('`') ? '`` ' + txt + ' ``' : '`' + txt + '`'
+    }
+
+    if (/^H[1-6]$/.test(tag)) {
+      const level = Number(tag[1])
+      const inner = serializeChildren(el).replace(/\s*\n+\s*/g, ' ').trim()
+      return inner ? '\n\n' + '#'.repeat(level) + ' ' + inner + '\n\n' : ''
+    }
+
+    if (tag === 'LI') {
+      const parentTag = el.parentElement?.tagName
+      let prefix = '- '
+      if (parentTag === 'OL') {
+        const siblings = Array.from(el.parentElement.children).filter((c) => c.tagName === 'LI')
+        const idx = siblings.indexOf(el)
+        prefix = `${idx >= 0 ? idx + 1 : 1}. `
+      }
+      const inner = serializeChildren(el).trim().replace(/\n/g, '\n  ')
+      return inner ? '\n' + prefix + inner : ''
+    }
+
+    if (tag === 'UL' || tag === 'OL') {
+      return '\n' + serializeChildren(el) + '\n'
+    }
+
+    if (tag === 'BLOCKQUOTE') {
+      const inner = serializeChildren(el).trim()
+      if (!inner) return ''
+      return (
+        '\n\n' +
+        inner
+          .split('\n')
+          .map((l) => '> ' + l)
+          .join('\n') +
+        '\n\n'
+      )
+    }
+
+    if (
+      tag === 'P' ||
+      tag === 'DIV' ||
+      tag === 'SECTION' ||
+      tag === 'ARTICLE' ||
+      tag === 'MESSAGE-CONTENT'
+    ) {
+      const inner = serializeChildren(el)
+      return inner ? '\n\n' + inner + '\n\n' : ''
+    }
+
+    return serializeChildren(el)
+  }
+
+  function serializeChildren(parent) {
+    let out = ''
+    for (const child of parent.childNodes) {
+      out += serializeNode(child)
+    }
+    return out
+  }
+
+  const cleanMarkdown = (root) => {
+    if (!root) return ''
+    return serializeNode(root)
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+  }
+
+  const findMainAnswerNode = (responseNode) => {
+    // Carefully pick main answer container that is NOT inside <model-thoughts>
+    const candidates = [
+      '.markdown-main-panel',
+      'message-content .markdown',
+      'message-content',
+      '.model-response-text',
+      '.markdown',
+    ]
+    for (const sel of candidates) {
+      const matches = responseNode.querySelectorAll(sel)
+      for (const m of matches) {
+        if (!m.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]')) {
+          return m
+        }
+      }
+    }
+    return responseNode
+  }
+
+  const getResponses = () => {
+    const containerSelectors = [
+      'model-response',
+      '[data-test-id*="model-response"]',
+      'message-content.model-response-text',
+      '.model-response-text',
+      '.response-container-content',
+    ]
+    let nodes = []
+    let matchedSelector = null
+    for (const sel of containerSelectors) {
+      const found = Array.from(document.querySelectorAll(sel))
+      if (found.length > 0) {
+        nodes = found
+        matchedSelector = sel
+        break
+      }
+    }
+
+    const items = nodes.map((node) => {
+      const hasThoughts = Boolean(
+        node.querySelector('model-thoughts, .thoughts-container, [data-test-id*="thought"]')
+      )
+      const hasSpinner = Boolean(
+        node.querySelector(
+          'mat-progress-spinner, mat-progress-bar, [aria-busy="true"], .loading-indicator, .thinking-indicator, .pending'
+        )
+      )
+      const hasFooterActions = Boolean(
+        node.querySelector(
+          'message-actions button, button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id*="copy"], button[aria-label*="Good response" i], thumb-up-button'
+        )
+      )
+      const body = findMainAnswerNode(node)
+      const text = cleanMarkdown(body)
+      const thinking = hasSpinner || (hasThoughts && !text && !hasFooterActions)
+      return {
+        text,
+        thinking,
+        hasThoughts,
+        hasFooterActions,
+      }
+    })
+    return { matchedSelector, count: items.length, items }
+  }
+
+  const editor = findEditor()
+  const sendBtn = findSendButton()
+  const stopBtn = findStopButton()
+  const authState = detectAuthState(editor)
+  const responses = getResponses()
+  const lastResp = responses.items[responses.items.length - 1] || null
+
+  const recentText = (lastResp?.text || '') + '\n' + (document.body?.innerText || '').slice(0, 600)
+  const rateLimited =
+    /you('ve| have) reached your (gemini|chat|usage|daily|prompt)? ?limit|too many requests|quota exceeded|配额已用完|已达到.*上限|请求过多/i.test(
+      recentText
+    )
+
+  return {
+    url,
+    title,
+    readyState,
+    authState, // 'signed_in' | 'guest' | 'auth_wall' | 'captcha' | 'loading'
+    loggedIn: authState === 'signed_in',
+    needsLogin: authState === 'auth_wall' || authState === 'guest',
+    needsHuman: authState === 'captcha' || authState === 'auth_wall' || authState === 'guest',
+    rateLimited,
+    editorSelector: editor?.selector || null,
+    hasDraft: Boolean(editor?.hasDraft),
+    sendButton: sendBtn,
+    stopButton: stopBtn,
+    isGenerating: Boolean(stopBtn) || Boolean(lastResp?.thinking),
+    responseSelector: responses.matchedSelector,
+    responseCount: responses.count,
+    lastHasFooterActions: Boolean(lastResp?.hasFooterActions),
+    lastReply: lastResp?.text || '',
+  }
+}
+
+const PAGE_INSPECT_EXPR = `(${inspectGeminiPage.toString()})()`
+
+export async function getStatus(port = DEFAULT_CDP_PORT) {
+  let version
+  try {
+    version = await getCdpVersion(port)
+  } catch (err) {
+    return {
+      ok: false,
+      cdpReachable: false,
+      port,
+      error: `Chrome CDP is not reachable on 127.0.0.1:${port}. Call start_gemini_web_chrome (or run "gemini-web-bot start-chrome") first.`,
+      detail: err.message,
+    }
+  }
+
+  const safety = await readSafetyState()
+  const cooldownRemainingSec =
+    safety.cooldownUntil && safety.cooldownUntil > Date.now()
+      ? Math.ceil((safety.cooldownUntil - Date.now()) / 1000)
+      : 0
+
+  const tabs = await listGeminiTabs(port)
+  if (tabs.length === 0) {
+    return {
+      ok: true,
+      cdpReachable: true,
+      port,
+      browser: version.Browser,
+      geminiTabCount: 0,
+      authState: 'no_tab',
+      loggedIn: false,
+      cooldownRemainingSec,
+      note: 'Chrome is running on port 9222, but no gemini.google.com tab is open. Call start_gemini_web_chrome to pop open the Gemini window and sign in.',
+    }
+  }
+
+  const target = tabs.find((t) => t.url.includes('gemini.google.com/app')) || tabs[0]
+  const cdp = new CdpSession(target.wsUrl)
+  try {
+    await cdp.connect()
+    const state = await cdp.eval(PAGE_INSPECT_EXPR)
+    return {
+      ok: true,
+      cdpReachable: true,
+      port,
+      browser: version.Browser,
+      geminiTabCount: tabs.length,
+      activeTab: { id: target.id, title: state.title, url: state.url },
+      authState: state.authState,
+      loggedIn: state.loggedIn,
+      needsLogin: state.needsLogin,
+      isGenerating: state.isGenerating,
+      responseCount: state.responseCount,
+      cooldownRemainingSec,
+      editorSelector: state.editorSelector,
+      responseSelector: state.responseSelector,
+      ...(state.authState === 'guest'
+        ? {
+            note: 'Tab is currently in signed-out Guest mode ("Sign in" button is visible). Please click "Sign in" in the debug Chrome window to use your Google account quota.',
+          }
+        : {}),
+    }
+  } finally {
+    cdp.close()
+  }
+}
+
+export async function debugDom(port = DEFAULT_CDP_PORT, tabId = null) {
+  const target = await resolveGeminiTab({ port, tabId, autoOpen: false })
+  if (!target) throw new Error('No open gemini.google.com tab found.')
+  const cdp = new CdpSession(target.wsUrl)
+  try {
+    await cdp.connect()
+    const state = await cdp.eval(PAGE_INSPECT_EXPR)
+    const buttons = await cdp.eval(`(() => {
+      return Array.from(document.querySelectorAll('button, a[href*="ServiceLogin"]')).slice(0, 45).map((b) => ({
+        tag: b.tagName,
+        ariaLabel: b.getAttribute('aria-label'),
+        testId: b.getAttribute('data-test-id'),
+        tooltip: b.getAttribute('mattooltip'),
+        cls: b.className,
+        text: (b.innerText || '').trim().slice(0, 40),
+        disabled: Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true')
+      })).filter((x) => x.ariaLabel || x.testId || x.tooltip || x.text)
+    })()`)
+    return { tab: { id: target.id, url: target.url }, state, sampleButtons: buttons }
+  } finally {
+    cdp.close()
+  }
+}
+
+export async function getLastReply({ port = DEFAULT_CDP_PORT, tabId = null } = {}) {
+  const target = await resolveGeminiTab({ port, tabId, autoOpen: false })
+  if (!target) throw new Error('No open gemini.google.com tab found.')
+  const cdp = new CdpSession(target.wsUrl)
+  try {
+    await cdp.connect()
+    const state = await cdp.eval(PAGE_INSPECT_EXPR)
+    return {
+      url: state.url,
+      title: state.title,
+      authState: state.authState,
+      isGenerating: state.isGenerating,
+      responseCount: state.responseCount,
+      reply: state.lastReply,
+    }
+  } finally {
+    cdp.close()
+  }
+}
+
+export async function buildPromptWithContext(prompt, contextFiles = []) {
+  const cleanPrompt = String(prompt || '').replace(/\r\n/g, '\n')
+  if (!Array.isArray(contextFiles) || contextFiles.length === 0) return cleanPrompt
+  let totalBytes = 0
+  const blocks = []
+
+  for (const rawPath of contextFiles) {
+    const absPath = resolve(String(rawPath))
+    if (isSensitiveFilePath(absPath)) {
+      throw new Error(
+        `Blocked sensitive file in context_files for security: ${absPath} (never send secrets/keys/.env to web chat)`
+      )
+    }
+    const st = await stat(absPath)
+    if (!st.isFile()) throw new Error(`context_files entry is not a file: ${absPath}`)
+    if (st.size > MAX_TOTAL_CONTEXT_BYTES) {
+      throw new Error(`File too large to inline (${st.size} bytes > ${MAX_TOTAL_CONTEXT_BYTES}): ${absPath}`)
+    }
+    const buf = await readFile(absPath)
+    if (buf.subarray(0, 4096).includes(0)) {
+      throw new Error(`Binary file cannot be inlined as text context: ${absPath}`)
+    }
+    totalBytes += buf.length
+    if (totalBytes > MAX_TOTAL_CONTEXT_BYTES) {
+      throw new Error(`Combined context_files exceed ${MAX_TOTAL_CONTEXT_BYTES} bytes limit.`)
+    }
+    const text = buf.toString('utf8').replace(/\r\n/g, '\n')
+    blocks.push(`=== File: ${basename(absPath)} (${absPath}) ===\n\`\`\`\n${text}\n\`\`\``)
+  }
+
+  return `${blocks.join('\n\n')}\n\n=== Request ===\n${cleanPrompt}`
+}
+
+async function waitForReadyState(cdp, timeoutMs = 15000, signal = null) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const state = await cdp.eval(PAGE_INSPECT_EXPR)
+    if (state.authState !== 'loading') return state
+    await sleep(400, signal)
+  }
+  return cdp.eval(PAGE_INSPECT_EXPR)
+}
+
+async function openFreshChatInTab(cdp, signal = null) {
+  // Prefer SPA "New chat" click to avoid full reload & keep experience natural
+  const clickedNew = await cdp.eval(`(() => {
+    const selectors = [
+      'a[data-test-id="new-chat-button"]',
+      'button[data-test-id="new-chat-button"]',
+      'a[aria-label*="New chat" i]',
+      'button[aria-label*="New chat" i]',
+      'a[aria-label*="新对话"]',
+      'button[aria-label*="新对话"]',
+      'a[aria-label*="发起新对话"]',
+      'button[aria-label*="发起新对话"]',
+      'a[href="/app"]'
+    ];
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect();
+        const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+        if (r.width > 0 && r.height > 0 && !disabled) {
+          el.click();
+          return { clicked: true, selector: sel };
+        }
+      }
+    }
+    return { clicked: false };
+  })()`)
+
+  if (clickedNew?.clicked) {
+    const spaDeadline = Date.now() + 5000
+    while (Date.now() < spaDeadline) {
+      await sleep(350, signal)
+      const st = await cdp.eval(PAGE_INSPECT_EXPR)
+      if (st.responseCount === 0 && st.editorSelector) return st
+    }
+  }
+
+  // Fallback to full navigation and wait until document load + fresh chat state settle
+  await cdp.send('Page.navigate', { url: GEMINI_APP_URL })
+  await sleep(900, signal)
+  const navDeadline = Date.now() + 15000
+  while (Date.now() < navDeadline) {
+    const st = await cdp.eval(PAGE_INSPECT_EXPR).catch(() => null)
+    if (
+      st &&
+      st.readyState === 'complete' &&
+      (st.needsHuman || (st.editorSelector && st.responseCount === 0))
+    ) {
+      return st
+    }
+    await sleep(400, signal)
+  }
+  return waitForReadyState(cdp, 5000, signal)
+}
+
+export async function askGemini({
+  prompt,
+  contextFiles = [],
+  newChat = false,
+  allowGuest = false,
+  timeoutSec = 180,
+  port = DEFAULT_CDP_PORT,
+  tabId = null,
+  signal = null,
+}) {
+  if (!prompt || !String(prompt).trim()) {
+    throw new Error('prompt is required and cannot be empty.')
+  }
+
+  const fullPrompt = await buildPromptWithContext(String(prompt), contextFiles)
+  const timeoutMs = Math.max(15, Math.min(600, Number(timeoutSec) || 180)) * 1000
+
+  return withLock(
+    async () => {
+      // 1. Check circuit-breaker cooldown & minimum inter-request pacing
+      const safety = await readSafetyState()
+      const now = Date.now()
+      if (safety.cooldownUntil && safety.cooldownUntil > now) {
+        const retryAfterSec = Math.ceil((safety.cooldownUntil - now) / 1000)
+        return {
+          ok: false,
+          status: safety.cooldownReason || 'cooldown',
+          retryAfterSec,
+          message: `Safety circuit breaker active (${safety.cooldownReason || 'cooldown'}): waiting ${retryAfterSec}s before sending automated requests to protect your Google account.`,
+        }
+      }
+
+      if (safety.lastRequestAt && now - safety.lastRequestAt < MIN_REQUEST_INTERVAL_MS) {
+        await sleep(MIN_REQUEST_INTERVAL_MS - (now - safety.lastRequestAt), signal)
+      }
+
+      // 2. Verify CDP is running
+      try {
+        await getCdpVersion(port)
+      } catch {
+        throw new Error(
+          `Chrome CDP is not running on 127.0.0.1:${port}. Call start_gemini_web_chrome (or run "gemini-web-bot start-chrome") and sign in to https://gemini.google.com/app first.`
+        )
+      }
+
+      const target = await resolveGeminiTab({ port, tabId, autoOpen: true })
+      const cdp = new CdpSession(target.wsUrl)
+      try {
+        await cdp.connect()
+
+        let state = newChat
+          ? await openFreshChatInTab(cdp, signal)
+          : await waitForReadyState(cdp, 15000, signal)
+
+        if (state.authState === 'captcha') {
+          await writeSafetyState({
+            cooldownUntil: Date.now() + CAPTCHA_COOLDOWN_MS,
+            cooldownReason: 'captcha',
+          })
+          await activateTab(target.id, port).catch(() => {})
+          return {
+            ok: false,
+            status: 'needs_human',
+            authState: 'captcha',
+            url: state.url,
+            message:
+              'Google displayed a CAPTCHA / verification prompt in the debug Chrome window. Ask the user (via hand_to_user) to solve it manually before retrying.',
+          }
+        }
+
+        if (state.authState === 'auth_wall' || (state.authState === 'guest' && !allowGuest)) {
+          await activateTab(target.id, port).catch(() => {})
+          return {
+            ok: false,
+            status: 'needs_login',
+            authState: state.authState,
+            url: state.url,
+            message:
+              state.authState === 'guest'
+                ? 'Gemini Web is currently in signed-out Guest mode ("Sign in" button is visible), so your Google account quota is not active. Ask the user (via hand_to_user) to click "Sign in" in the debug Chrome window on port 9222, then retry.'
+                : 'Gemini Web is not signed in. Ask the user (via hand_to_user) to sign in manually in the debug Chrome window on port 9222, then retry.',
+          }
+        }
+
+        if (!state.editorSelector) {
+          return {
+            ok: false,
+            status: 'editor_not_found',
+            authState: state.authState,
+            url: state.url,
+            message: 'Gemini input editor was not found on the page. Run "gemini-web-bot debug-dom" to inspect.',
+          }
+        }
+
+        if (state.isGenerating) {
+          return {
+            ok: false,
+            status: 'busy',
+            url: state.url,
+            message:
+              'Gemini Web is currently generating a response in this tab. Wait for it to finish or pass new_chat=true.',
+          }
+        }
+
+        const baselineCount = state.responseCount
+        const baselineLastReply = state.lastReply
+
+        // 3. Focus editor and clear any leftover draft
+        const focusRes = await cdp.eval(
+          `(() => {
+            const selectors = [
+              'rich-textarea .ql-editor[contenteditable="true"]',
+              'div.ql-editor[contenteditable="true"]',
+              'rich-textarea [contenteditable="true"]',
+              'div[role="textbox"][contenteditable="true"]',
+              '[role="textbox"][contenteditable="true"]',
+              'textarea[placeholder]'
+            ];
+            for (const sel of selectors) {
+              const el = document.querySelector(sel);
+              if (!el) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              el.focus();
+              if (el.tagName === 'TEXTAREA') {
+                el.value = '';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+              } else {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const selObj = window.getSelection();
+                selObj.removeAllRanges();
+                selObj.addRange(range);
+                document.execCommand('delete', false);
+              }
+              return { ok: true, selector: sel };
+            }
+            return { ok: false };
+          })()`,
+          { userGesture: true }
+        )
+
+        if (!focusRes?.ok) {
+          throw new Error('Could not focus Gemini input box. Run "gemini-web-bot debug-dom" to inspect selectors.')
+        }
+
+        await sleep(180, signal)
+
+        // 4. Insert text via CDP Input.insertText (handles multi-line & CJK without touching system clipboard)
+        await cdp.send('Input.insertText', { text: fullPrompt }, 30000)
+
+        // Natural human-like pause (350–700ms) + wait up to 2.5s for Angular/Quill to enable Send button
+        const jitterMs = 350 + Math.floor(Math.random() * 350)
+        await sleep(jitterMs, signal)
+
+        let clicked = { clicked: false }
+        const sendWaitDeadline = Date.now() + 2500
+        while (Date.now() < sendWaitDeadline) {
+          clicked = await cdp.eval(
+            `(() => {
+              const selectors = [
+                'button[data-test-id="send-button"]',
+                'button.send-button',
+                'button[aria-label="Send message"]',
+                'button[aria-label="Send"]',
+                'button[aria-label*="发送"]',
+                'button[aria-label*="Send" i]',
+                'button[mattooltip*="Send" i]',
+                'button[mattooltip*="发送"]'
+              ];
+              for (const sel of selectors) {
+                for (const el of document.querySelectorAll(sel)) {
+                  const r = el.getBoundingClientRect();
+                  const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+                  if (r.width > 0 && r.height > 0 && !disabled) {
+                    el.click();
+                    return { clicked: true, selector: sel };
+                  }
+                }
+              }
+              return { clicked: false };
+            })()`,
+            { userGesture: true }
+          )
+          if (clicked?.clicked) break
+          await sleep(200, signal)
+        }
+
+        if (!clicked?.clicked) {
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: 'keyDown',
+            key: 'Enter',
+            code: 'Enter',
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+          })
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: 'keyUp',
+            key: 'Enter',
+            code: 'Enter',
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+          })
+        }
+
+        await writeSafetyState({ lastRequestAt: Date.now() })
+
+        // 5. Poll until generation starts and cleanly settles
+        const startTime = Date.now()
+        const deadline = startTime + timeoutMs
+        let sawActivity = false
+        let lastSeenText = ''
+        let stableSince = 0
+
+        while (Date.now() < deadline) {
+          await sleep(650, signal)
+          const cur = await cdp.eval(PAGE_INSPECT_EXPR)
+
+          if (cur.authState === 'captcha' || cur.authState === 'auth_wall') {
+            if (cur.authState === 'captcha') {
+              await writeSafetyState({
+                cooldownUntil: Date.now() + CAPTCHA_COOLDOWN_MS,
+                cooldownReason: 'captcha',
+              })
+            }
+            return {
+              ok: false,
+              status: cur.authState === 'captcha' ? 'needs_human' : 'needs_login',
+              authState: cur.authState,
+              url: cur.url,
+              message: 'Session redirected to login or CAPTCHA verification during generation.',
+            }
+          }
+
+          const hasNewResponse =
+            cur.responseCount > baselineCount ||
+            (cur.lastReply.length > 0 && cur.lastReply !== baselineLastReply)
+
+          if (cur.isGenerating || hasNewResponse || !cur.hasDraft) {
+            if (cur.isGenerating || hasNewResponse) sawActivity = true
+          }
+
+          if (sawActivity && hasNewResponse) {
+            const text = cur.lastReply || ''
+            if (cur.isGenerating) {
+              lastSeenText = text
+              stableSince = 0
+            } else if (text.length > 0) {
+              if (text === lastSeenText) {
+                if (!stableSince) stableSince = Date.now()
+                // Settle faster (1.6s) once Gemini renders its message footer actions (Copy/Thumb),
+                // or 2.6s text-stability fallback otherwise.
+                const requiredStableMs = cur.lastHasFooterActions ? 1600 : 2600
+                if (Date.now() - stableSince >= requiredStableMs) {
+                  if (cur.rateLimited) {
+                    await writeSafetyState({
+                      cooldownUntil: Date.now() + RATE_LIMIT_COOLDOWN_MS,
+                      cooldownReason: 'rate_limited',
+                    })
+                  }
+                  return {
+                    ok: true,
+                    status: cur.rateLimited ? 'rate_limited' : 'done',
+                    url: cur.url,
+                    title: cur.title,
+                    elapsedSec: Number(((Date.now() - startTime) / 1000).toFixed(1)),
+                    reply: text,
+                  }
+                }
+              } else {
+                lastSeenText = text
+                stableSince = Date.now()
+              }
+            }
+          }
+
+          if (!sawActivity && Date.now() - startTime > 16000) {
+            return {
+              ok: false,
+              status: 'send_not_detected',
+              url: cur.url,
+              message:
+                'Prompt was typed, but no Gemini response started within 16s. Check the debug Chrome window or run "gemini-web-bot debug-dom".',
+            }
+          }
+        }
+
+        const finalState = await cdp.eval(PAGE_INSPECT_EXPR).catch(() => null)
+        return {
+          ok: false,
+          status: 'timeout',
+          url: finalState?.url || target.url,
+          elapsedSec: Number(((Date.now() - startTime) / 1000).toFixed(1)),
+          partialReply: finalState?.lastReply || lastSeenText || '',
+          message: `Timed out after ${timeoutSec}s while waiting for Gemini. Call get_gemini_web_last_reply shortly to fetch the completed answer.`,
+        }
+      } finally {
+        cdp.close()
+      }
+    },
+    { signal }
+  )
+}
