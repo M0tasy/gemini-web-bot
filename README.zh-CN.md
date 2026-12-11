@@ -103,7 +103,7 @@ node cli.mjs ask --model @coding "请用一句话打个招呼，并给出一个 
 
 ---
 
-## 接入 Mira（Mirasim）、Claude Code 或 Cursor
+## 接入 Mira（Mirasim）、Orca、Claude Code 或 Cursor
 
 ### 方式一：通过 Mira 官方 `ui-cli` 注册全局 MCP（推荐）
 
@@ -122,7 +122,24 @@ node cli.mjs ask --model @coding "请用一句话打个招呼，并给出一个 
 
 如果你想在 Mira 频道里专门建一个 **Gemini Bot 协作助手**，可直接参考 **[`docs/mira-bot-role.md`](docs/mira-bot-role.md)** 中的完整职责矩阵与开箱即用的系统提示词（System Prompt）。
 
-### 方式二：标准 `mcp.json`（适配 Claude Code / Cursor / 任意 stdio MCP 客户端）
+### 方式二：接入 Orca（一行命令装插件 + 与 Mira 共享并发池）
+
+作为轻量 MCP 插件直接安装到 Orca（零多余权限声明）：
+
+```bash
+orca plugin install M0tasy/gemini-web-bot
+```
+
+（可选）安装通用 Agent Skill（同时覆盖 Orca / Codex / Claude Code / Pi）：
+
+```bash
+mkdir -p ~/.agents/skills/gemini-web-bot
+cp skills/gemini-web-bot/SKILL.md ~/.agents/skills/gemini-web-bot/SKILL.md
+```
+
+> **支持 Mira 与 Orca 同时并跑**：底层 `send.lock`、按 Tab 租约锁与 `tasks.json` 全为跨进程文件锁，Mira 与 Orca 同时调用同一个 `127.0.0.1:9222` 已登录 Chrome 也不会互相冲突。
+
+### 方式三：标准 `mcp.json`（适配 Claude Code / Cursor / 任意 stdio MCP 客户端）
 
 ```json
 {
@@ -184,6 +201,11 @@ gemini-web-bot/
 ├── gemini-web.mjs          # Gemini 网页驱动、四态鉴权、语义档位切换、统一的 submit/poll/ask 引擎
 ├── mcp-server.mjs          # 标准 stdio JSON-RPC 2.0 MCP Server（8 个工具，支持 Batch 与请求取消）
 ├── cli.mjs                 # 终端命令行工具
+├── orca-plugin.json        # Orca 插件清单（支持 `orca plugin install M0tasy/gemini-web-bot`）
+├── orca-worker.mjs         # 极简 Orca Worker，自动记录安装后的 MCP 入口路径
+├── skills/
+│   └── gemini-web-bot/
+│       └── SKILL.md        # 通用 Agent Skill（适配 Orca / Mira / Codex / Claude Code / Pi）
 ├── test.mjs                # 单元测试（npm test）
 ├── docs/
 │   └── mira-bot-role.md    # Mira / Agent 专属 Gemini Bot 职责规划、NEED_FILES 协议与系统提示词模板

@@ -1,0 +1,33 @@
+{
+  "manifestVersion": 2,
+  "id": "gemini-web-bot",
+  "name": "Gemini Web Bot",
+  "version": "0.5.0",
+  "description": "Zero-dependency local MCP server bridging Orca, Mira, Claude Code, Cursor & Antigravity to your signed-in Gemini Web session via loopback Chrome CDP — multimodal file uploads, 2-3 tab concurrency pool, async submit/poll, and Git/repo context packing.",
+  "author": {
+    "name": "M0tasy",
+    "url": "https://github.com/M0tasy"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/M0tasy/gemini-web-bot",
+  "homepage": "https://github.com/M0tasy/gemini-web-bot",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "orca-worker.mjs",
+  "contributes": {
+    "mcpServers": [
+      {
+        "name": "gemini-web-bot",
+        "command": "node",
+        "args": [
+          "-e",
+          "Promise.all([import('node:fs'),import('node:os'),import('node:path'),import('node:url')]).then(async([fs,os,path,url])=>{const h=os.homedir(),c=[];try{const j=JSON.parse(fs.readFileSync(path.join(h,'.local','share','gemini-web-bot','mcp-entry.json'),'utf8'));if(j&&j.path)c.push(j.path)}catch{}const dirs=[path.join(h,'Library','Application Support','orca','plugins'),path.join(h,'.config','orca','plugins'),path.join(h,'.orca','plugins'),process.env.APPDATA?path.join(process.env.APPDATA,'orca','plugins'):''].filter(Boolean);for(const d of dirs){try{for(const n of fs.readdirSync(d)){if(n==='gemini-web-bot'||n.endsWith('.gemini-web-bot'))c.push(path.join(d,n,'mcp-server.mjs'))}}catch{}}c.push(path.join(h,'.local','share','gemini-web-bot','mcp-server.mjs'));const f=c.find(p=>p&&fs.existsSync(p));if(!f){console.error('gemini-web-bot MCP server not found');process.exit(1)}const m=await import(url.pathToFileURL(f).href);m.startStdioServer()})"
+        ]
+      }
+    ]
+  },
+  "capabilities": []
+}

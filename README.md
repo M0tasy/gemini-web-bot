@@ -105,7 +105,7 @@ node cli.mjs ask --model @coding "Say hello in one sentence and show a 2-line Py
 
 ---
 
-## Connecting to Mira (Mirasim), Claude Code, or Cursor
+## Connecting to Mira (Mirasim), Orca, Claude Code, or Cursor
 
 ### Option A: Mira (Mirasim) via `ui-cli` (Recommended)
 
@@ -124,7 +124,24 @@ Register the global MCP server directly into your running Mira host (avoiding in
 
 To set up a dedicated **Gemini Bot Assistant** in Mira Channels, see **[`docs/mira-bot-role.md`](docs/mira-bot-role.md)** for a complete responsibility charter and copy-paste system prompt.
 
-### Option B: Standard `mcp.json` (Claude Code / Cursor / Any stdio MCP Client)
+### Option B: Orca (One-Command Plugin Install + Shared Cross-App Pool)
+
+Install as an Orca MCP plugin (zero UI bloat, zero extra permissions):
+
+```bash
+orca plugin install M0tasy/gemini-web-bot
+```
+
+*(Optional)* Install the cross-agent Skill for Orca, Codex, Claude Code, and Pi:
+
+```bash
+mkdir -p ~/.agents/skills/gemini-web-bot
+cp skills/gemini-web-bot/SKILL.md ~/.agents/skills/gemini-web-bot/SKILL.md
+```
+
+> **Cross-App Safe**: Because `send.lock`, per-tab leases, and `tasks.json` use cross-process file locks on disk, **Mira and Orca can run simultaneously** sharing the exact same signed-in Chrome (`127.0.0.1:9222`) without colliding.
+
+### Option C: Standard `mcp.json` (Claude Code / Cursor / Any stdio MCP Client)
 
 ```json
 {
@@ -186,6 +203,11 @@ gemini-web-bot/
 ├── gemini-web.mjs          # Gemini Web DOM driver, 4-state auth, semantic tiers, unified submit/poll/ask
 ├── mcp-server.mjs          # Standard stdio JSON-RPC 2.0 MCP server (8 tools, batch + cancellation)
 ├── cli.mjs                 # Terminal CLI wrapper
+├── orca-plugin.json        # Orca plugin manifest (`orca plugin install M0tasy/gemini-web-bot`)
+├── orca-worker.mjs         # Minimal Orca worker recording installed MCP entry path
+├── skills/
+│   └── gemini-web-bot/
+│       └── SKILL.md        # Universal Agent Skill (Orca / Mira / Codex / Claude Code / Pi)
 ├── test.mjs                # Unit tests (`npm test`)
 ├── docs/
 │   └── mira-bot-role.md    # Ready-to-use role charter, NEED_FILES protocol & system prompt

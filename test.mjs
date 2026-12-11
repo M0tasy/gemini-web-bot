@@ -299,3 +299,18 @@ test('MCP v0.5.0 exposes 8 tools, supports async submit/poll, multimodal/git arg
   const cancelled = await askPromise
   assert.equal(cancelled.result.isError, true)
 })
+
+test('orca-plugin.json manifest and universal SKILL.md are valid', async () => {
+  const manifest = JSON.parse(await readFile(new URL('./orca-plugin.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.manifestVersion, 2)
+  assert.equal(manifest.id, 'gemini-web-bot')
+  assert.equal(manifest.main, 'orca-worker.mjs')
+  assert.equal(Array.isArray(manifest.contributes?.mcpServers), true)
+  assert.equal(manifest.contributes.mcpServers[0].name, 'gemini-web-bot')
+  assert.equal(existsSync(new URL('./orca-worker.mjs', import.meta.url)), true)
+
+  const skill = await readFile(new URL('./skills/gemini-web-bot/SKILL.md', import.meta.url), 'utf8')
+  assert.match(skill, /^---\nname: gemini-web-bot\n/)
+  assert.match(skill, /ask_gemini_web/)
+  assert.match(skill, /NEED_FILES/)
+})
