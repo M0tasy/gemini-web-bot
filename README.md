@@ -84,6 +84,7 @@ npm test
 
 ```bash
 chmod +x cli.mjs mcp-server.mjs
+mkdir -p ~/.local/bin
 ln -sf "$(pwd)/cli.mjs" ~/.local/bin/gemini-web-bot
 ```
 
