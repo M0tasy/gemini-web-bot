@@ -22,10 +22,11 @@
 
 ```mermaid
 flowchart LR
-    A["Mira / Claude Code / Cursor / Antigravity"] -->|"stdio MCP (JSON-RPC 2.0)"| B["mcp-server.mjs"]
+    A["Mira / Claude Code / Cursor / Antigravity"] -->|"stdio MCP (8 个工具 · 同步与异步)"| B["mcp-server.mjs"]
     CLI["终端 CLI (gemini-web-bot)"] --> C
-    B --> C["gemini-web.mjs（串行锁 · 敏感文件拦截 · 护号限速熔断）"]
-    C -->|"回环 CDP 127.0.0.1:9222"| D["独立配置目录的本机 Chrome (gemini.google.com)"]
+    B --> P["context-packer.mjs (多模态上传 · git_diff · >30KiB 自动转 .md)"]
+    P --> C["gemini-web.mjs + locks.mjs (短发信锁 · 2-3 Tab 并发池)"]
+    C -->|"回环 CDP 127.0.0.1:9222"| D["独立配置目录的本机 Chrome (2-3 个 Gemini 标签页)"]
     D -->|"清洗后的 Markdown 回复"| C
     C --> B --> A
 ```
@@ -46,18 +47,17 @@ flowchart LR
 ## 核心特性
 
 * **真正的零依赖**：纯 ESM 脚本，直接跑在 Node.js `>= 22` 上，无需安装任何 npm 包或浏览器驱动。
-* **动态模型探测与“免改名”语义档位别名**：提供 `list_gemini_web_models` 动态探测当前账号网页端可用模型及 `tierMap` 档位映射，在 `ask_gemini_web` 中既可传具体模型名，也可直接传语义档位别名（**`@coding`** / **`@deep`** / **`@fast`** / **`@auto`**）——以后即便 Google 把模型代号从 `Hydrogen` 换成 `Krypton` 也无需修改任何代码或 Bot 提示词。
-* **精准四态登录检测（防访客态误判）**：准确区分 `signed_in`（已登录账号）、`guest`（未登录但页面显示输入框和 `Sign in` 按钮）、`auth_wall`（跳转登录页）和 `captcha`（验证码拦截），绝不会在未登录访客态下白发请求。
-* **适配 Thinking 思考模型 + 高保真 Markdown 还原**：
-  * 自动跳过 `<model-thoughts>` 思考过程块，只提取最终正文并等待完整生成。
-  * 自研不依赖渲染布局的 DOM → Markdown 序列化器，完整保留各级标题、段落、有序/无序列表、Markdown 表格、行内代码与围栏代码块（```` ```python ```` 等）。
-* **支持新开对话与多轮追问**：独立任务传 `new_chat: true`（优先点网页原生 `New chat` 走 SPA 秒切，回退整页导航并等待就绪），同一话题追问传 `new_chat: false`。
-* **本地 `context_files` 安全内联**：支持直接传入本地代码/文本文件绝对路径（合并上限 `180 KiB`），自动拦截二进制文件及敏感凭证路径（`.env*`、`*.pem`、`*.key`、`id_rsa*`、`oauth_creds.json`、`setting.json` 等），防止密钥外泄。
-* **多重护号与稳健性设计**：
-  * 拉起正版 Chrome 时**不加** `--enable-automation`（保持 `navigator.webdriver === false`），严格绑定 `127.0.0.1` 回环与独立 `--user-data-dir`。
-  * 自动禁用后台窗口渲染节流，Chrome 最小化放后台也能稳定流式输出，日常派单不抢窗口焦点。
-  * 跨进程文件锁保证串行单并发 + 最小 `4s` 请求间隔 + 自然随机停顿；一旦检测到 **CAPTCHA 验证码**或 **限流（Rate Limit）**，立即触发自动冷却熔断，绝不死循环硬撞风控。
-* **完整 MCP 协议适配**：支持 `initialize`、`ping`、`tools/list`（含只读/破坏性注解）、`tools/call`、JSON-RPC 批量请求（Batch）及 `notifications/cancelled`（在 Mira 点停止可立即取消等待并释放锁），已通过 Mira `gemini-schema.cjs` 校验。
+* **原生静默多模态上传 + `>30 KiB` 大文本自动转附件**：
+  * 支持通过 `attach_files` 直接上传本地图片（PNG/JPG/WebP/GIF）、PDF 论文、CSV/XLSX 表格或代码文档（单文件 `<= 20 MiB`），基于 CDP `DOM.setFileInputFiles` 静默挂载，**零系统文件弹窗、不抢前台焦点**。
+  * 汇总纯文本上下文 `<= 30 KiB` 时直接内联；超过 **`30 KiB`**（最高 `2 MiB`）时**自动打包为临时 `.md` 文件走原生附件上传**，发完立即清理临时文件，彻底根治 Quill 富文本大段粘贴卡顿。
+* **两级轻量锁 + 2~3 Tab 并发池 + 异步派单（`submit` / `poll`）**：
+  * 将并发控制拆分为全局短发信锁 `send.lock`（仅占用 ~3~6 秒并强制遵守 4s 发信间隔护号）与按 Tab 独立的生成租约锁（`GEMINI_MAX_TABS` 默认 `2`，硬封顶 `3`），支持 2~3 个任务在不同标签页**真正并行思考输出**。
+  * 同时提供非阻塞的 `submit_gemini_web_task` + `poll_gemini_web_task` 与同步的 `ask_gemini_web`（底层 100% 复用同一套引擎，零重复代码）。
+* **内置 Git Diff 与目录上下文打包器**：
+  * `git_diff_cwd`（配合可选 `git_diff_base` / `git_diff_staged`）一键提取 `git status` + `git diff`，一句话搞定 Code Review。
+  * `context_dirs` 自动生成目录树并收集源码，智能跳过 `.git`、`node_modules`、`target`、软链、二进制与敏感密钥文件。
+* **动态模型探测与“免改名”语义档位别名**：提供 `list_gemini_web_models` 动态输出模型清单与 `tierMap`，支持直接传 **`@coding`** / **`@deep`** / **`@fast`** / **`@auto`** 语义档位，无惧 Google 更换模型代号。
+* **精准四态登录检测 + 高保真 Markdown 还原 + 护号熔断**：准确区分 `signed_in` / `guest` / `auth_wall` / `captcha`；自动剥离 `<model-thoughts>` 思考过程，完整保留标题、列表、表格与代码块；遇验证码或限流自动进入冷却熔断。
 
 ---
 
@@ -137,27 +137,31 @@ node cli.mjs ask --model @coding "请用一句话打个招呼，并给出一个 
 
 ---
 
-## MCP 工具列表
+## MCP 工具列表（共 8 个）
 
 | 工具名 | 只读 | 说明 |
 |---|---|---|
-| `gemini_web_status` | 是 | 检查 `127.0.0.1:9222` CDP 连接、当前标签页 URL、`authState`、`currentModel`（当前选中模型）、生成状态与剩余冷却时间。 |
-| `list_gemini_web_models` | 是 | 动态打开网页模型选择器，返回当前账号下所有可用模型/模式及自动识别的语义档位映射 `tierMap`（`@coding` / `@deep` / `@fast` / `@auto`）。 |
+| `gemini_web_status` | 是 | 检查 `127.0.0.1:9222` CDP 连接、`authState`、`currentModel`、并发池占用（`busyTabCount` / `maxTabs`）与冷却时间。 |
+| `list_gemini_web_models` | 是 | 动态打开网页模型选择器，返回所有可用模型/模式及自动识别的语义档位映射 `tierMap`（`@coding` / `@deep` / `@fast` / `@auto`）。 |
 | `start_gemini_web_chrome` | 否 | 启动（或在 macOS 窗口被关后重开）独立调试版 Chrome 并打开 `https://gemini.google.com/app`。 |
-| `ask_gemini_web` | 否 | 向 Gemini 网页端发送 `prompt`（可选 `model` 具体模型名或 `@coding`/`@deep`/`@fast`/`@auto` 档位别名、`context_files`、`new_chat`、`timeout_sec`、`tab_id`）并等待返回完整 Markdown 回复。 |
-| `get_gemini_web_last_reply` | 是 | 不发新消息，直接读取当前 Gemini 标签页的最新一条 Markdown 回复（适合超长生成超时后补抓）。 |
+| `ask_gemini_web` | 否 | 发送 `prompt`（支持 `model`、`attach_files` 多模态附件、`context_files`、`context_dirs`、`git_diff_cwd`、`new_chat` 等）并同步等待完整 Markdown 回复。 |
+| `submit_gemini_web_task` | 否 | 非阻塞异步派单：从并发池分配空闲标签页、上传附件并点击发送，约 3~6 秒即刻返回 `{ taskId, tabId }`。 |
+| `poll_gemini_web_task` | 是 | 查询 `submit_gemini_web_task` 返回的 `task_id` 状态（`wait_sec=0` 瞬时轮询，或 `wait_sec=10..300` 长轮询），完成后自动释放标签页槽位。 |
+| `get_gemini_web_last_reply` | 是 | 不发新消息，直接读取指定 Gemini 标签页的最新一条 Markdown 回复。 |
 | `list_gemini_web_tabs` | 是 | 列出调试版 Chrome 中当前打开的所有 `gemini.google.com` 标签页。 |
 
 ## 命令行（CLI）用法
 
 ```bash
 gemini-web-bot start-chrome                      # 拉起或恢复独立调试版 Chrome（127.0.0.1:9222）
-gemini-web-bot status                            # 检查 CDP、登录态与当前选中模型
-gemini-web-bot models                            # 列出当前账号下所有可选模型/模式
+gemini-web-bot status                            # 检查 CDP、登录态、当前模型与标签页并发池占用
+gemini-web-bot models                            # 列出当前账号下所有可选模型及 tierMap
 gemini-web-bot tabs                              # 列出当前打开的 Gemini 标签页
-gemini-web-bot ask <prompt> [--model <name>] [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
-gemini-web-bot last                              # 读取当前页最新一条 Markdown 回复
-gemini-web-bot debug-dom                         # 网页改版时快速排查实时 DOM 选择器
+gemini-web-bot ask <prompt> [--model @coding] [--attach img.png] [--file a.ts] [--dir src/] [--git-diff .] [--new-chat]
+gemini-web-bot submit <prompt> [相同参数]        # 异步非阻塞派单，立即返回 { taskId, tabId }
+gemini-web-bot poll <taskId> [--wait 60]         # 查询进度或等待异步任务返回最终 Markdown
+gemini-web-bot last [--tab <tabId>]              # 读取最新一条 Markdown 回复
+gemini-web-bot debug-dom [--tab <tabId>]         # 网页改版时快速排查实时 DOM 选择器
 ```
 
 ### 环境变量
@@ -166,6 +170,7 @@ gemini-web-bot debug-dom                         # 网页改版时快速排查�
 |---|---|---|
 | `GEMINI_CDP_PORT` | `9222` | 独立 Chrome 使用的本机回环 CDP 端口。 |
 | `GEMINI_CHROME_BIN` | 自动探测 | 自定义 Chrome / Chromium / Brave 可执行文件路径。 |
+| `GEMINI_MAX_TABS` | `2`（上限 `3`） | 标签页并发池最大并发 Tab 数（硬封顶为 `3` 以保护 Google 账号）。 |
 
 ---
 
@@ -173,13 +178,15 @@ gemini-web-bot debug-dom                         # 网页改版时快速排查�
 
 ```text
 gemini-web-bot/
-├── cdp.mjs                 # 零依赖回环 CDP 客户端（基于 Node 22 内置 WebSocket + fetch）
-├── gemini-web.mjs          # Gemini 网页端自动化、四态鉴权检测、Markdown 序列化与护号熔断
-├── mcp-server.mjs          # 标准 stdio JSON-RPC 2.0 MCP Server（支持 Batch 与请求取消）
+├── cdp.mjs                 # 零依赖回环 CDP 客户端 + 静默 DOM.setFileInputFiles 原语
+├── context-packer.mjs      # 敏感路径过滤、多模态校验、git_diff/目录打包、>30KiB 自动转 .md 附件
+├── locks.mjs               # 两级并发锁（send.lock + 按 Tab 租约锁）与异步任务状态表
+├── gemini-web.mjs          # Gemini 网页驱动、四态鉴权、语义档位切换、统一的 submit/poll/ask 引擎
+├── mcp-server.mjs          # 标准 stdio JSON-RPC 2.0 MCP Server（8 个工具，支持 Batch 与请求取消）
 ├── cli.mjs                 # 终端命令行工具
 ├── test.mjs                # 单元测试（npm test）
 ├── docs/
-│   └── mira-bot-role.md    # Mira / Agent 专属 Gemini Bot 职责规划与系统提示词模板
+│   └── mira-bot-role.md    # Mira / Agent 专属 Gemini Bot 职责规划、NEED_FILES 协议与系统提示词模板
 ├── package.json
 ├── README.md               # 英文文档
 ├── README.zh-CN.md         # 中文文档

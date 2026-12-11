@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency stdio MCP Server exposing Gemini Web (via local Chrome CDP) to Mira / Mirasim.
+// Zero-dependency stdio MCP Server exposing Gemini Web (via local Chrome CDP) to Mira / Mirasim — v0.5.0.
 
 import { realpathSync } from 'node:fs'
 import { createInterface } from 'node:readline'
@@ -10,19 +10,78 @@ import {
   getStatus,
   listGeminiTabs,
   listModels,
+  pollGeminiTask,
   startChrome,
+  submitGeminiTask,
 } from './gemini-web.mjs'
 
 export const SERVER_INFO = {
   name: 'gemini-web-bot',
-  version: '0.4.0',
+  version: '0.5.0',
+}
+
+// Shared request properties for both synchronous `ask_gemini_web` and async `submit_gemini_web_task` (zero schema duplication)
+const TASK_INPUT_PROPERTIES = {
+  prompt: {
+    type: 'string',
+    description: 'The prompt, task, or review request to send to Gemini Web.',
+  },
+  model: {
+    type: 'string',
+    description:
+      'Optional Gemini Web model or semantic tier alias: "@coding" (coding & complex tasks), "@deep" (deep analysis/reasoning), "@fast" (everyday fast help), "@auto" (automatic), or any literal model name from list_gemini_web_models.',
+  },
+  attach_files: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Optional list of absolute file paths (images PNG/JPG/WebP/GIF, PDFs, CSV/XLSX, docs, or code; <= 20 MiB each, max 10) to upload natively to Gemini Web.',
+  },
+  context_files: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Optional list of absolute local text/code file paths. Combined context <= 30 KiB is inlined; > 30 KiB (up to 2 MiB) is automatically bundled as a .md file attachment.',
+  },
+  context_dirs: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Optional list of local directory paths to snapshot (tree + non-binary source files, automatically skipping .git, node_modules, target, build, and secrets).',
+  },
+  git_diff_cwd: {
+    type: 'string',
+    description:
+      'Optional local Git repository directory path; automatically collects `git status --short` and `git diff` for effortless code reviews.',
+  },
+  git_diff_base: {
+    type: 'string',
+    description: 'Optional Git base ref (e.g. "HEAD~1" or "main") when git_diff_cwd is set.',
+  },
+  git_diff_staged: {
+    type: 'boolean',
+    description: 'If true with git_diff_cwd, collects `--staged` diff.',
+  },
+  new_chat: {
+    type: 'boolean',
+    description:
+      'If true, starts a fresh Gemini conversation before sending. Default false (continues the chosen tab conversation).',
+  },
+  timeout_sec: {
+    type: 'number',
+    description: 'Maximum seconds allowed for Gemini generation (15–600, default 180).',
+  },
+  tab_id: {
+    type: 'string',
+    description: 'Optional CDP target tab ID from list_gemini_web_tabs (useful for follow-ups in a specific tab).',
+  },
 }
 
 export const TOOLS = [
   {
     name: 'gemini_web_status',
     description:
-      'Check whether the local debug Chrome (CDP 127.0.0.1:9222) and Gemini Web (gemini.google.com) session are running, signed into a Google account (signed_in vs guest vs auth_wall), and which Gemini model is currently selected.',
+      'Check local debug Chrome (CDP 127.0.0.1:9222), Gemini Web login state (signed_in vs guest vs auth_wall), currently selected model, and pooled tab usage (busyTabCount / maxTabs).',
     annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
@@ -32,7 +91,7 @@ export const TOOLS = [
   {
     name: 'list_gemini_web_models',
     description:
-      'Inspect the live Gemini Web model picker menu and list all available models/modes for the current signed-in account, plus a dynamic semantic tierMap (@coding, @deep, @fast, @auto).',
+      'Inspect the live Gemini Web model picker menu and return all available models/modes plus a dynamic semantic tierMap (@coding, @deep, @fast, @auto).',
     annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
@@ -47,7 +106,7 @@ export const TOOLS = [
   {
     name: 'start_gemini_web_chrome',
     description:
-      'Launch or bring up the isolated debug Google Chrome instance (127.0.0.1:9222) at https://gemini.google.com/app. If the user is not signed in yet, call this first and ask the user to complete Google sign-in once.',
+      'Launch or bring up the isolated debug Google Chrome instance (127.0.0.1:9222) at https://gemini.google.com/app. Call this first if Chrome is not running or user needs to sign in.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     inputSchema: {
       type: 'object',
@@ -57,39 +116,42 @@ export const TOOLS = [
   {
     name: 'ask_gemini_web',
     description:
-      'Delegate a question, code review, architecture design, long-context analysis, or second-opinion task to Gemini Web (gemini.google.com) using the signed-in Google account quota, and wait for the complete Markdown reply. Serialized and rate-protected.',
+      'Send a task (with optional multimodal attach_files, context_files, context_dirs, or git_diff_cwd) to Gemini Web and wait synchronously for the complete Markdown reply. Uses a 2–3 tab concurrency pool.',
     annotations: { readOnlyHint: false, destructiveHint: false },
     inputSchema: {
       type: 'object',
       required: ['prompt'],
+      properties: { ...TASK_INPUT_PROPERTIES },
+    },
+  },
+  {
+    name: 'submit_gemini_web_task',
+    description:
+      'Non-blocking async dispatch: claim an idle Gemini tab slot (up to GEMINI_MAX_TABS), upload any attachments/context, click Send, and return { taskId, tabId } immediately (~3–6s) so you can do other work in parallel and collect the reply via poll_gemini_web_task.',
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: { ...TASK_INPUT_PROPERTIES },
+    },
+  },
+  {
+    name: 'poll_gemini_web_task',
+    description:
+      'Check progress or collect the final Markdown reply for a taskId returned by submit_gemini_web_task. Set wait_sec=0 for an instant non-blocking check, or wait_sec=10..120 to long-poll.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['task_id'],
       properties: {
-        prompt: {
+        task_id: {
           type: 'string',
-          description: 'The prompt, task, or review request to send to Gemini Web.',
+          description: 'The taskId returned by submit_gemini_web_task.',
         },
-        model: {
-          type: 'string',
-          description:
-            'Optional Gemini Web model or future-proof semantic tier alias: "@coding" (coding & complex tasks), "@deep" (deep analysis/reasoning), "@fast" (everyday fast help), "@auto" (automatic), or any literal model name from list_gemini_web_models. Fails closed if unavailable or disabled.',
-        },
-        context_files: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'Optional list of absolute local text/code file paths to inline into the prompt (combined cap 180 KiB; sensitive files like .env / keys are blocked).',
-        },
-        new_chat: {
-          type: 'boolean',
-          description:
-            'If true, starts a fresh Gemini conversation before sending. Default false (continues the active tab conversation).',
-        },
-        timeout_sec: {
+        wait_sec: {
           type: 'number',
-          description: 'Maximum seconds to wait for Gemini to finish generating (15–600, default 180).',
-        },
-        tab_id: {
-          type: 'string',
-          description: 'Optional CDP target tab ID from list_gemini_web_tabs.',
+          description:
+            'Optional seconds to wait if the task is still generating (0 for instant status check, up to 300; default 0).',
         },
       },
     },
@@ -97,14 +159,14 @@ export const TOOLS = [
   {
     name: 'get_gemini_web_last_reply',
     description:
-      'Read the latest Gemini Markdown response from the active gemini.google.com tab without sending a new prompt (useful if a long generation timed out and finished shortly after).',
+      'Read the latest Gemini Markdown response from a gemini.google.com tab without sending a new prompt.',
     annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         tab_id: {
           type: 'string',
-          description: 'Optional CDP target tab ID from list_gemini_web_tabs.',
+          description: 'Optional CDP target tab ID from list_gemini_web_tabs or submit_gemini_web_task.',
         },
       },
     },
@@ -127,6 +189,33 @@ function textResult(text, isError = false) {
   }
 }
 
+function mapTaskArgs(args = {}, signal = null) {
+  return {
+    prompt: args?.prompt,
+    model: args?.model || null,
+    attachFiles: args?.attach_files || [],
+    contextFiles: args?.context_files || [],
+    contextDirs: args?.context_dirs || [],
+    gitDiffCwd: args?.git_diff_cwd || null,
+    gitDiffBase: args?.git_diff_base || null,
+    gitDiffStaged: Boolean(args?.git_diff_staged),
+    newChat: Boolean(args?.new_chat),
+    timeoutSec: args?.timeout_sec || 180,
+    tabId: args?.tab_id || null,
+    signal,
+  }
+}
+
+function formatCompletedReply(res) {
+  const extras = []
+  if (res.tabId) extras.push(`tab=${res.tabId}`)
+  if (res.attachedCount > 0) extras.push(`attachments=${res.attachedCount}`)
+  if (res.packedAsAttachment) extras.push('packed=md')
+  const extraStr = extras.length ? ` | ${extras.join(' | ')}` : ''
+  const meta = `[Gemini Web | status=${res.status} | model=${res.model || 'unknown'} | elapsed=${res.elapsedSec}s${extraStr} | url=${res.url}]\n\n`
+  return meta + res.reply
+}
+
 export function createMcpHandler(deps = {}) {
   const runners = {
     getStatus: deps.getStatus || getStatus,
@@ -135,6 +224,8 @@ export function createMcpHandler(deps = {}) {
     listGeminiTabs: deps.listGeminiTabs || listGeminiTabs,
     getLastReply: deps.getLastReply || getLastReply,
     askGemini: deps.askGemini || askGemini,
+    submitGeminiTask: deps.submitGeminiTask || submitGeminiTask,
+    pollGeminiTask: deps.pollGeminiTask || pollGeminiTask,
   }
 
   const inflightControllers = new Map()
@@ -164,25 +255,32 @@ export function createMcpHandler(deps = {}) {
 
       case 'get_gemini_web_last_reply': {
         const res = await runners.getLastReply({ tabId: args?.tab_id || null })
-        const header = `[Gemini Web | auth=${res.authState} | generating=${res.isGenerating} | url=${res.url}]\n\n`
+        const header = `[Gemini Web | auth=${res.authState} | model=${res.currentModel || 'unknown'} | generating=${res.isGenerating} | url=${res.url}]\n\n`
         return textResult(header + (res.reply || '(empty)'))
       }
 
       case 'ask_gemini_web': {
-        const res = await runners.askGemini({
-          prompt: args?.prompt,
-          model: args?.model || null,
-          contextFiles: args?.context_files || [],
-          newChat: Boolean(args?.new_chat),
-          timeoutSec: args?.timeout_sec || 180,
-          tabId: args?.tab_id || null,
+        const res = await runners.askGemini(mapTaskArgs(args, signal))
+        if (!res.ok) return textResult(JSON.stringify(res, null, 2), true)
+        return textResult(formatCompletedReply(res))
+      }
+
+      case 'submit_gemini_web_task': {
+        const res = await runners.submitGeminiTask(mapTaskArgs(args, signal))
+        return textResult(JSON.stringify(res, null, 2), !res.ok)
+      }
+
+      case 'poll_gemini_web_task': {
+        const res = await runners.pollGeminiTask({
+          taskId: args?.task_id,
+          waitSec: args?.wait_sec ?? 0,
           signal,
         })
-        if (!res.ok) {
-          return textResult(JSON.stringify(res, null, 2), true)
+        if (!res.ok) return textResult(JSON.stringify(res, null, 2), true)
+        if (res.status === 'done' || res.status === 'rate_limited') {
+          return textResult(formatCompletedReply(res))
         }
-        const meta = `[Gemini Web | status=${res.status} | model=${res.model || 'unknown'} | elapsed=${res.elapsedSec}s | url=${res.url}]\n\n`
-        return textResult(meta + res.reply)
+        return textResult(JSON.stringify(res, null, 2))
       }
 
       default:
@@ -257,9 +355,7 @@ export function startStdioServer() {
   let stdinClosed = false
 
   const maybeExit = () => {
-    if (stdinClosed && activeCount === 0) {
-      process.exit(0)
-    }
+    if (stdinClosed && activeCount === 0) process.exit(0)
   }
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })

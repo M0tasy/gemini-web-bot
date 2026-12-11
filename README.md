@@ -22,10 +22,11 @@ When your primary coding agent (e.g., Antigravity, Claude Code, Cursor, Pi) work
 
 ```mermaid
 flowchart LR
-    A["Mira / Claude Code / Cursor / Antigravity"] -->|"stdio MCP (JSON-RPC 2.0)"| B["mcp-server.mjs"]
+    A["Mira / Claude Code / Cursor / Antigravity"] -->|"stdio MCP (8 tools · sync & async)"| B["mcp-server.mjs"]
     CLI["Terminal CLI (gemini-web-bot)"] --> C
-    B --> C["gemini-web.mjs (Serial Lock · Secret Filter · Rate Pacing)"]
-    C -->|"Loopback CDP 127.0.0.1:9222"| D["Isolated Local Chrome (gemini.google.com)"]
+    B --> P["context-packer.mjs (attach_files · git_diff · >30KiB auto .md)"]
+    P --> C["gemini-web.mjs + locks.mjs (Send Lock · 2-3 Tab Pool)"]
+    C -->|"Loopback CDP 127.0.0.1:9222"| D["Isolated Local Chrome (2-3 Gemini Web Tabs)"]
     D -->|"Clean Markdown Reply"| C
     C --> B --> A
 ```
@@ -46,18 +47,19 @@ flowchart LR
 ## Key Features
 
 - **Zero Dependencies**: Pure ESM running directly on Node.js `>= 22` (`WebSocket` + `fetch` built in).
-- **Dynamic Model Discovery & Future-Proof Semantic Tiers**: Inspect available Gemini Web models/modes live via `list_gemini_web_models` (with automatic `tierMap`) and pass either a literal model name or a future-proof semantic tier alias (`@coding`, `@deep`, `@fast`, `@auto`) on `ask_gemini_web` — immune to Google renaming model codenames, skips clicking if already selected, and fails closed if unavailable or rate-limited.
-- **Accurate 4-State Auth Detection**: Distinguishes `signed_in`, `guest` (signed-out Gemini page where the input box is visible alongside a `Sign in` button), `auth_wall`, and `captcha` so you never accidentally burn prompts in Guest mode.
-- **Thinking-Model Safe & Clean Markdown Extraction**:
-  - Skips `<model-thoughts>` reasoning blocks while waiting for the final answer.
-  - Uses a layout-independent DOM-to-Markdown serializer so headings, paragraphs, ordered/unordered lists, tables, inline code, and fenced ```` ```lang ```` code blocks are preserved intact.
-- **SPA New Chat & Follow-up Support**: Pass `new_chat: true` to isolate unrelated tasks (clicks native `New chat` first, falling back to full navigation with ready-state verification), or `new_chat: false` to follow up in the same thread.
-- **Safe `context_files` Inlining**: Pass local text/code file paths (up to `180 KiB` combined) directly in `ask_gemini_web`. Binary files and sensitive paths (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `oauth_creds.json`, `setting.json`, etc.) are automatically blocked before leaving disk.
-- **Account-Safety Guardrails**:
-  - Launches genuine local Chrome **without** `--enable-automation` (`navigator.webdriver === false`), strictly on `127.0.0.1`, in an isolated `--user-data-dir`.
-  - Disables background occlusion throttling so Gemini keeps streaming smoothly while Chrome is minimized.
-  - Cross-process serial file lock (no concurrent tab collisions), minimum 4s request pacing + natural human-like jitter, and automatic **cooldown circuit breakers** on CAPTCHA or rate limits.
-- **Full MCP Spec Support**: `initialize`, `ping`, `tools/list` (with `readOnlyHint`/`destructiveHint` annotations), `tools/call`, JSON-RPC batch arrays, and `notifications/cancelled` (cancelling a turn in Mira immediately aborts waiting and releases the lock).
+- **Native Multimodal Uploads & Automatic `>30 KiB` Attachment Bundling**:
+  - Pass `attach_files` (PNG/JPG/WebP/GIF images, PDFs, CSV/XLSX spreadsheets, documents, or code up to `20 MiB` each) via silent CDP `DOM.setFileInputFiles` — zero OS file-picker popups or focus stealing.
+  - Combined text context `<= 30 KiB` is inlined directly; context `> 30 KiB` (up to `2 MiB`) is **automatically bundled into a temporary `.md` attachment** and cleaned up immediately after dispatch (eliminating Quill rich-editor freezes).
+- **Two-Level Locks, 2–3 Tab Concurrency Pool & Async `submit` / `poll`**:
+  - Splits concurrency into a short-lived global `send.lock` (~3–6s, enforcing a 4s anti-ban pacing interval) and per-tab generation leases (`GEMINI_MAX_TABS`, default `2`, hard-capped at `3`), allowing 2–3 Gemini tabs to think and stream **truly in parallel**.
+  - Provides non-blocking `submit_gemini_web_task` + `poll_gemini_web_task` alongside synchronous `ask_gemini_web` (which reuses the exact same engine with zero duplicate code).
+- **Built-in Repository & Git Diff Context Packing**:
+  - Pass `git_diff_cwd` (plus optional `git_diff_base` / `git_diff_staged`) to auto-collect `git status` + `git diff` for one-command code reviews.
+  - Pass `context_dirs` to snapshot directory trees + source files while automatically skipping `.git`, `node_modules`, `target`, binaries, symlinks, and secrets.
+- **Dynamic Model Discovery & Future-Proof Semantic Tiers**: Inspect available Gemini Web models/modes live via `list_gemini_web_models` (with automatic `tierMap`) and pass either a literal model name or a future-proof semantic tier alias (`@coding`, `@deep`, `@fast`, `@auto`) on `ask_gemini_web` / `submit_gemini_web_task`.
+- **Accurate 4-State Auth Detection**: Distinguishes `signed_in`, `guest`, `auth_wall`, and `captcha` so you never accidentally burn prompts in Guest mode.
+- **Thinking-Model Safe & Clean Markdown Extraction**: Skips `<model-thoughts>` reasoning blocks and uses a layout-independent DOM-to-Markdown serializer preserving headings, lists, tables, inline code, and fenced ```` ```lang ```` code blocks.
+- **Account-Safety Guardrails**: Genuine local Chrome without `--enable-automation` (`navigator.webdriver === false`), strict `127.0.0.1` loopback binding, sensitive-file blocklist, and automatic cooldown circuit breakers on CAPTCHA or rate limits.
 
 ---
 
@@ -137,27 +139,31 @@ To set up a dedicated **Gemini Bot Assistant** in Mira Channels, see **[`docs/mi
 
 ---
 
-## MCP Tools Reference
+## MCP Tools Reference (8 Tools)
 
 | Tool | Read-Only | Description |
 |---|---|---|
-| `gemini_web_status` | Yes | Checks CDP reachability (`127.0.0.1:9222`), active tab URL, `authState` (`signed_in` / `guest` / `auth_wall` / `captcha`), `currentModel`, generation status, and cooldown timer. |
-| `list_gemini_web_models` | Yes | Opens the live Gemini Web model picker menu and returns all available models/modes (`title`, `subtitle`, `selected`, `disabled`) plus a dynamic semantic `tierMap` (`@coding`, `@deep`, `@fast`, `@auto`). |
+| `gemini_web_status` | Yes | Checks CDP reachability (`127.0.0.1:9222`), `authState`, `currentModel`, pooled tab usage (`busyTabCount` / `maxTabs`), and cooldown timer. |
+| `list_gemini_web_models` | Yes | Opens the live Gemini Web model picker menu and returns all available models/modes plus a dynamic semantic `tierMap` (`@coding`, `@deep`, `@fast`, `@auto`). |
 | `start_gemini_web_chrome` | No | Launches (or restores a window for) the isolated debug Chrome at `https://gemini.google.com/app`. |
-| `ask_gemini_web` | No | Sends `prompt` (plus optional `model` name or `@coding`/`@deep`/`@fast`/`@auto` tier alias, `context_files`, `new_chat`, `timeout_sec`, `tab_id`) to Gemini Web and returns the complete Markdown reply. |
-| `get_gemini_web_last_reply` | Yes | Reads the latest Markdown reply from the active Gemini tab without sending a new prompt (handy if a very long answer timed out). |
+| `ask_gemini_web` | No | Sends `prompt` (with optional `model`, `attach_files`, `context_files`, `context_dirs`, `git_diff_cwd`, `new_chat`, `timeout_sec`, `tab_id`) and waits synchronously for the complete Markdown reply. |
+| `submit_gemini_web_task` | No | Non-blocking async dispatch: claims a pooled Gemini tab slot, uploads attachments/context, clicks Send, and returns `{ taskId, tabId }` in ~3–6s. |
+| `poll_gemini_web_task` | Yes | Checks progress (`wait_sec=0`) or long-polls (`wait_sec=10..300`) for a `task_id` from `submit_gemini_web_task`, releasing the tab slot upon completion. |
+| `get_gemini_web_last_reply` | Yes | Reads the latest Markdown reply from a Gemini tab without sending a new prompt. |
 | `list_gemini_web_tabs` | Yes | Lists open `gemini.google.com` tabs in the debug Chrome. |
 
 ## CLI Reference
 
 ```bash
 gemini-web-bot start-chrome                      # Launch/bring up isolated debug Chrome on 127.0.0.1:9222
-gemini-web-bot status                            # Inspect CDP, login status, and currently selected model
-gemini-web-bot models                            # List available Gemini Web models/modes on current account
+gemini-web-bot status                            # Inspect CDP, login status, model, and tab pool usage
+gemini-web-bot models                            # List available Gemini Web models & semantic tierMap
 gemini-web-bot tabs                              # List open Gemini tabs
-gemini-web-bot ask <prompt> [--model <name>] [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
-gemini-web-bot last                              # Print latest Markdown reply from active tab
-gemini-web-bot debug-dom                         # Inspect live DOM selectors if Gemini Web UI changes
+gemini-web-bot ask <prompt> [--model @coding] [--attach img.png] [--file a.ts] [--dir src/] [--git-diff .] [--new-chat]
+gemini-web-bot submit <prompt> [same options]    # Non-blocking async submit -> returns { taskId, tabId }
+gemini-web-bot poll <taskId> [--wait 60]         # Poll or collect final Markdown reply for async taskId
+gemini-web-bot last [--tab <tabId>]              # Print latest Markdown reply from a tab
+gemini-web-bot debug-dom [--tab <tabId>]         # Inspect live DOM selectors if Gemini Web UI changes
 ```
 
 ### Environment Variables
@@ -166,6 +172,7 @@ gemini-web-bot debug-dom                         # Inspect live DOM selectors if
 |---|---|---|
 | `GEMINI_CDP_PORT` | `9222` | Loopback CDP port used to talk to the isolated Chrome instance. |
 | `GEMINI_CHROME_BIN` | Auto-detected | Custom path to Google Chrome / Chromium / Brave executable. |
+| `GEMINI_MAX_TABS` | `2` (max `3`) | Max concurrent Gemini tabs in the tab pool (hard-capped at `3` for account safety). |
 
 ---
 
@@ -173,13 +180,15 @@ gemini-web-bot debug-dom                         # Inspect live DOM selectors if
 
 ```text
 gemini-web-bot/
-├── cdp.mjs                 # Zero-dependency loopback CDP client (Node 22 WebSocket + fetch)
-├── gemini-web.mjs          # Gemini Web automation, 4-state auth check, Markdown serializer, safety pacing
-├── mcp-server.mjs          # Standard stdio JSON-RPC 2.0 MCP server (batch + cancellation support)
+├── cdp.mjs                 # Zero-dependency loopback CDP client + silent DOM.setFileInputFiles
+├── context-packer.mjs      # Secret filter, multimodal validator, git_diff/dir packer, >30KiB .md bundler
+├── locks.mjs               # Two-level locks (send.lock + per-tab leases) & async task store
+├── gemini-web.mjs          # Gemini Web DOM driver, 4-state auth, semantic tiers, unified submit/poll/ask
+├── mcp-server.mjs          # Standard stdio JSON-RPC 2.0 MCP server (8 tools, batch + cancellation)
 ├── cli.mjs                 # Terminal CLI wrapper
 ├── test.mjs                # Unit tests (`npm test`)
 ├── docs/
-│   └── mira-bot-role.md    # Ready-to-use role charter & system prompt for Mira / Agent assistants
+│   └── mira-bot-role.md    # Ready-to-use role charter, NEED_FILES protocol & system prompt
 ├── package.json
 ├── README.md
 ├── README.zh-CN.md

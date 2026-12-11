@@ -1,7 +1,12 @@
 # Runtime browser profile & local state (NEVER commit user session data)
 chrome-profile/
+tabs/
+tmp-uploads/
 active.lock
+send.lock
+state.lock
 safety-state.json
+tasks.json
 
 # OS & Node artifacts
 .DS_Store

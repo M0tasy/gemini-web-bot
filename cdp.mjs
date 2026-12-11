@@ -68,6 +68,13 @@ export async function activateTab(targetId, port = DEFAULT_CDP_PORT) {
   return res.ok
 }
 
+export async function closeTab(targetId, port = DEFAULT_CDP_PORT) {
+  const res = await fetch(`${cdpBaseUrl(port)}/json/close/${encodeURIComponent(targetId)}`, {
+    signal: AbortSignal.timeout(3000),
+  })
+  return res.ok
+}
+
 export class CdpSession {
   constructor(wsUrl) {
     this.wsUrl = wsUrl
@@ -189,6 +196,25 @@ export class CdpSession {
       throw new Error(`Page eval error: ${text}`)
     }
     return res.result?.value
+  }
+
+  async setFileInputFiles(selector, files, timeoutMs = 15000) {
+    const evalRes = await this.send(
+      'Runtime.evaluate',
+      {
+        expression: `document.querySelector(${JSON.stringify(selector)})`,
+        returnByValue: false,
+      },
+      timeoutMs
+    )
+    const objectId = evalRes?.result?.objectId
+    if (!objectId) return { ok: false, reason: 'input_not_found' }
+    try {
+      await this.send('DOM.setFileInputFiles', { objectId, files }, timeoutMs)
+      return { ok: true }
+    } finally {
+      await this.send('Runtime.releaseObject', { objectId }, 3000).catch(() => {})
+    }
   }
 
   close() {

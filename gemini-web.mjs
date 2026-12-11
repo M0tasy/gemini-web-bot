@@ -1,11 +1,12 @@
-// Gemini Web automation over loopback Chrome DevTools Protocol (CDP).
-// Zero external dependencies; requires Node 22+ and genuine local Google Chrome.
+// Gemini Web browser driver over loopback Chrome DevTools Protocol (CDP) — v0.5.0.
+// Zero external dependencies. Delegates input packing to ./context-packer.mjs and
+// two-level concurrency / async task state to ./locks.mjs (zero duplicated logic).
 
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import {
   CDP_HOST,
   CdpSession,
@@ -15,121 +16,35 @@ import {
   getCdpVersion,
   listTargets,
 } from './cdp.mjs'
+import {
+  buildPromptWithContext,
+  isSensitiveFilePath,
+  prepareRequestPayload,
+} from './context-packer.mjs'
+import {
+  CAPTCHA_COOLDOWN_MS,
+  DEFAULT_DATA_DIR,
+  MIN_REQUEST_INTERVAL_MS,
+  RATE_LIMIT_COOLDOWN_MS,
+  generateTaskId,
+  getMaxTabs,
+  getTaskRecord,
+  readSafetyState,
+  readTabLease,
+  releaseTabLease,
+  saveTaskRecord,
+  sleep,
+  tryAcquireTabLease,
+  updateSafetyState,
+  updateTaskRecord,
+  withSendLock,
+} from './locks.mjs'
 
-export const DATA_DIR = join(homedir(), '.local', 'share', 'gemini-web-bot')
+export { buildPromptWithContext, isSensitiveFilePath, prepareRequestPayload }
+
+export const DATA_DIR = DEFAULT_DATA_DIR
 export const CHROME_PROFILE_DIR = join(DATA_DIR, 'chrome-profile')
-const LOCK_PATH = join(DATA_DIR, 'active.lock')
-const SAFETY_STATE_PATH = join(DATA_DIR, 'safety-state.json')
 const GEMINI_APP_URL = 'https://gemini.google.com/app'
-const MAX_TOTAL_CONTEXT_BYTES = 180 * 1024 // 180 KiB cap for inlined context_files
-
-// Anti-abuse / account-safety pacing constants
-const MIN_REQUEST_INTERVAL_MS = 4000
-const RATE_LIMIT_COOLDOWN_MS = 120 * 1000
-const CAPTCHA_COOLDOWN_MS = 60 * 1000
-
-const SENSITIVE_PATH_PATTERNS = [
-  /(^|[\\/])\.env($|\.)/i,
-  /(^|[\\/])\.(ssh|aws|gnupg|kube)([\\/]|$)/i,
-  /\.(pem|key|p12|pfx|jks|keystore|kdbx)$/i,
-  /(^|[\\/])id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/i,
-  /(^|[\\/])(oauth_creds|credentials|client_secret|account-bindings|setting)\.json$/i,
-  /(^|[\\/])secret\.key$/i,
-  /(^|[\\/])cookies(\.sqlite|\.txt)?$/i,
-]
-
-export function isSensitiveFilePath(filePath) {
-  const normalized = String(filePath || '')
-  return SENSITIVE_PATH_PATTERNS.some((re) => re.test(normalized))
-}
-
-function sleep(ms, signal = null) {
-  if (signal?.aborted) return Promise.reject(new Error('Request cancelled'))
-  return new Promise((resolvePromise, rejectPromise) => {
-    const timer = setTimeout(() => {
-      if (signal) signal.removeEventListener('abort', onAbort)
-      resolvePromise()
-    }, ms)
-    function onAbort() {
-      clearTimeout(timer)
-      rejectPromise(new Error('Request cancelled'))
-    }
-    if (signal) signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function readSafetyState() {
-  try {
-    const raw = await readFile(SAFETY_STATE_PATH, 'utf8')
-    return JSON.parse(raw) || {}
-  } catch {
-    return {}
-  }
-}
-
-async function writeSafetyState(patch) {
-  await mkdir(DATA_DIR, { recursive: true })
-  const cur = await readSafetyState()
-  const next = { ...cur, ...patch }
-  await writeFile(SAFETY_STATE_PATH, JSON.stringify(next, null, 2), { mode: 0o600 })
-  return next
-}
-
-async function withLock(fn, { waitTimeoutMs = 120000, signal = null } = {}) {
-  await mkdir(DATA_DIR, { recursive: true })
-  const deadline = Date.now() + waitTimeoutMs
-  let acquired = false
-
-  while (!acquired) {
-    if (signal?.aborted) throw new Error('Request cancelled')
-    try {
-      const fh = await open(LOCK_PATH, 'wx', 0o600)
-      await fh.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }), 'utf8')
-      await fh.close()
-      acquired = true
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err
-      try {
-        const raw = await readFile(LOCK_PATH, 'utf8')
-        const parsed = JSON.parse(raw)
-        const ageMs = Date.now() - (parsed?.startedAt || 0)
-        if (!isPidAlive(parsed?.pid) || ageMs > 10 * 60 * 1000) {
-          await unlink(LOCK_PATH).catch(() => {})
-          continue
-        }
-      } catch {
-        try {
-          const st = await stat(LOCK_PATH)
-          if (Date.now() - st.mtimeMs > 10 * 60 * 1000) {
-            await unlink(LOCK_PATH).catch(() => {})
-            continue
-          }
-        } catch {}
-      }
-
-      if (Date.now() > deadline) {
-        throw new Error('Timed out waiting for another gemini-web-bot request to finish.')
-      }
-      await sleep(400, signal)
-    }
-  }
-
-  try {
-    return await fn()
-  } finally {
-    await unlink(LOCK_PATH).catch(() => {})
-  }
-}
 
 export function findChromeBinary() {
   const envBin = process.env.GEMINI_CHROME_BIN || process.env.CHROME_BIN
@@ -166,8 +81,6 @@ export function findChromeBinary() {
 export async function startChrome(port = DEFAULT_CDP_PORT) {
   try {
     const version = await getCdpVersion(port)
-    // On macOS, Chrome may remain running in the Dock with zero open windows.
-    // Ensure at least one Gemini tab is open and visible when startChrome is explicitly called.
     let tabs = await listGeminiTabs(port)
     let openedNewTab = false
     if (tabs.length === 0) {
@@ -195,8 +108,6 @@ export async function startChrome(port = DEFAULT_CDP_PORT) {
   }
 
   await mkdir(CHROME_PROFILE_DIR, { recursive: true, mode: 0o700 })
-  // Deliberately NO --enable-automation flag (keeps navigator.webdriver === false).
-  // Strictly bind CDP to 127.0.0.1 and disable background occlusion throttling so Gemini streams while minimized.
   const args = [
     `--remote-debugging-address=${CDP_HOST}`,
     `--remote-debugging-port=${port}`,
@@ -240,6 +151,8 @@ export async function listGeminiTabs(port = DEFAULT_CDP_PORT) {
       (t) =>
         t.type === 'page' &&
         typeof t.url === 'string' &&
+        !t.url.includes('/RotateCookiesPage') &&
+        !t.url.includes('/glic') &&
         (t.url.includes('gemini.google.com') || t.url.includes('accounts.google.com'))
     )
     .map((t) => ({
@@ -279,7 +192,6 @@ async function resolveGeminiTab({ port = DEFAULT_CDP_PORT, tabId = null, autoOpe
 }
 
 // Pure browser-side DOM inspector & Markdown serializer.
-// Exported so unit tests can run it directly against mock/JSDOM-like nodes.
 export function inspectGeminiPage() {
   const url = location.href
   const title = document.title
@@ -320,10 +232,12 @@ export function inspectGeminiPage() {
       'button.send-button',
       'button[aria-label="Send message"]',
       'button[aria-label="Send"]',
+      'button[aria-label*="傳送"]',
       'button[aria-label*="发送"]',
       'button[aria-label*="Send" i]',
-      'button[mattooltip*="Send" i]',
+      'button[mattooltip*="傳送"]',
       'button[mattooltip*="发送"]',
+      'button[mattooltip*="Send" i]',
     ]
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel)
@@ -360,6 +274,7 @@ export function inspectGeminiPage() {
             !label.includes('voice') &&
             !label.includes('dictat') &&
             !label.includes('录音') &&
+            !label.includes('語音') &&
             !label.includes('语音')
           ) {
             return { selector: sel, ariaLabel: btn.getAttribute('aria-label') || '' }
@@ -372,7 +287,6 @@ export function inspectGeminiPage() {
 
   const detectAuthState = (editorObj) => {
     const bodySample = (document.body?.innerText || '').slice(0, 1500)
-    // 1. CAPTCHA / Google sorry wall
     const hasCaptchaFrame = Boolean(
       document.querySelector('iframe[src*="recaptcha"], .g-recaptcha, #captcha-form')
     )
@@ -384,12 +298,10 @@ export function inspectGeminiPage() {
       return 'captcha'
     }
 
-    // 2. Google accounts sign-in page
     if (host.includes('accounts.google.com') || /ServiceLogin|InteractiveLogin/i.test(url)) {
       return 'auth_wall'
     }
 
-    // 3. Check for signed-in Google Account indicators vs top-bar "Sign in" CTA (Guest mode)
     const accountIndicator = document.querySelector(
       'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"], a[aria-label*="Google 帳戶"], button[aria-label*="Google 帳戶"], a[href*="SignOutOptions"], img[src*="googleusercontent.com/ogw/"], img[src*="lh3.googleusercontent.com/a/"], a.gb_B[aria-label], [data-test-id="conversation"]'
     )
@@ -416,7 +328,6 @@ export function inspectGeminiPage() {
       return 'loading'
     }
 
-    // While page just opened (<3.5s), wait for either account indicator or Sign-in CTA to hydrate
     if (!accountIndicator && typeof performance !== 'undefined' && performance.now() < 3500) {
       return 'loading'
     }
@@ -424,7 +335,6 @@ export function inspectGeminiPage() {
     return 'signed_in'
   }
 
-  // Layout-independent DOM -> Markdown serializer (avoids detached innerText newline-loss bug)
   const SKIP_TAGS = new Set([
     'MODEL-THOUGHTS',
     'BUTTON',
@@ -475,10 +385,7 @@ export function inspectGeminiPage() {
 
   function serializeNode(node) {
     if (!node) return ''
-    if (node.nodeType === 3) {
-      // Text node
-      return node.nodeValue || ''
-    }
+    if (node.nodeType === 3) return node.nodeValue || ''
     if (node.nodeType !== 1) return ''
     const el = node
     if (shouldSkipElement(el)) return ''
@@ -490,7 +397,7 @@ export function inspectGeminiPage() {
 
     if (tag === 'PRE') {
       const codeEl = el.querySelector('code')
-      const cls = (codeEl?.className || el.className || '')
+      const cls = codeEl?.className || el.className || ''
       const langMatch = String(cls).match(/language-([a-zA-Z0-9_+#.-]+)/)
       const lang = langMatch ? langMatch[1] : ''
       const rawCode = (codeEl ? codeEl.textContent : el.textContent) || ''
@@ -520,9 +427,7 @@ export function inspectGeminiPage() {
       return inner ? '\n' + prefix + inner : ''
     }
 
-    if (tag === 'UL' || tag === 'OL') {
-      return '\n' + serializeChildren(el) + '\n'
-    }
+    if (tag === 'UL' || tag === 'OL') return '\n' + serializeChildren(el) + '\n'
 
     if (tag === 'BLOCKQUOTE') {
       const inner = serializeChildren(el).trim()
@@ -553,9 +458,7 @@ export function inspectGeminiPage() {
 
   function serializeChildren(parent) {
     let out = ''
-    for (const child of parent.childNodes) {
-      out += serializeNode(child)
-    }
+    for (const child of parent.childNodes) out += serializeNode(child)
     return out
   }
 
@@ -569,7 +472,6 @@ export function inspectGeminiPage() {
   }
 
   const findMainAnswerNode = (responseNode) => {
-    // Carefully pick main answer container that is NOT inside <model-thoughts>
     const candidates = [
       '.markdown-main-panel',
       'message-content .markdown',
@@ -618,18 +520,13 @@ export function inspectGeminiPage() {
       )
       const hasFooterActions = Boolean(
         node.querySelector(
-          'message-actions button, button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id*="copy"], button[aria-label*="Good response" i], thumb-up-button'
+          'message-actions button, button[aria-label*="Copy" i], button[aria-label*="复制"], button[aria-label*="複製"], button[data-test-id*="copy"], button[aria-label*="Good response" i], thumb-up-button'
         )
       )
       const body = findMainAnswerNode(node)
       const text = cleanMarkdown(body)
       const thinking = hasSpinner || (hasThoughts && !text && !hasFooterActions)
-      return {
-        text,
-        thinking,
-        hasThoughts,
-        hasFooterActions,
-      }
+      return { text, thinking, hasThoughts, hasFooterActions }
     })
     return { matchedSelector, count: items.length, items }
   }
@@ -653,17 +550,30 @@ export function inspectGeminiPage() {
     return null
   }
 
+  const inspectAttachments = () => {
+    const chips = Array.from(document.querySelectorAll('uploader-file-preview')).filter(isVisible)
+    const uploading = chips.some((c) =>
+      Boolean(
+        c.querySelector(
+          'mat-progress-spinner, mat-spinner, mat-progress-bar, [role="progressbar"], .loading, .uploading'
+        )
+      )
+    )
+    return { count: chips.length, uploading }
+  }
+
   const editor = findEditor()
   const sendBtn = findSendButton()
   const stopBtn = findStopButton()
   const modelPicker = findModelPicker()
+  const attachments = inspectAttachments()
   const authState = detectAuthState(editor)
   const responses = getResponses()
   const lastResp = responses.items[responses.items.length - 1] || null
 
   const recentText = (lastResp?.text || '') + '\n' + (document.body?.innerText || '').slice(0, 600)
   const rateLimited =
-    /you('ve| have) reached your (gemini|chat|usage|daily|prompt)? ?limit|too many requests|quota exceeded|配额已用完|已达到.*上限|请求过多/i.test(
+    /you('ve| have) reached your (gemini|chat|usage|daily|prompt)? ?limit|too many requests|quota exceeded|配额已用完|已达到.*上限|已達到.*上限|请求过多|請求過多/i.test(
       recentText
     )
 
@@ -671,13 +581,15 @@ export function inspectGeminiPage() {
     url,
     title,
     readyState,
-    authState, // 'signed_in' | 'guest' | 'auth_wall' | 'captcha' | 'loading'
+    authState,
     loggedIn: authState === 'signed_in',
     needsLogin: authState === 'auth_wall' || authState === 'guest',
     needsHuman: authState === 'captcha' || authState === 'auth_wall' || authState === 'guest',
     rateLimited,
     currentModel: modelPicker?.label || null,
     modelPickerSelector: modelPicker?.selector || null,
+    attachmentCount: attachments.count,
+    attachmentUploading: attachments.uploading,
     editorSelector: editor?.selector || null,
     hasDraft: Boolean(editor?.hasDraft),
     sendButton: sendBtn,
@@ -691,6 +603,8 @@ export function inspectGeminiPage() {
 }
 
 const PAGE_INSPECT_EXPR = `(${inspectGeminiPage.toString()})()`
+
+// --- Model & Semantic Tier Matching ---
 
 const AUTO_ALIASES = new Set(['auto', '自动', '自動', 'default', '@auto', 'tier:auto'])
 const GENERIC_FAMILY_LABELS = new Set(['pro', 'flash', 'ultra', 'nano', 'thinking'])
@@ -728,7 +642,6 @@ const IMPLICIT_TIER_ALIASES = new Map([
   ['complex', '@coding'],
 ])
 
-// Short-lived in-memory snapshot of the last read model menu (avoids redundant menu clicks for @tier)
 let cachedMenuSnapshot = null
 const MENU_CACHE_TTL_MS = 5 * 60 * 1000
 
@@ -803,9 +716,7 @@ export function matchSemanticTier(tier, options = []) {
       }
     }
 
-    if (score > 0) {
-      scored.push({ opt, score })
-    }
+    if (score > 0) scored.push({ opt, score })
   }
 
   if (scored.length === 0) {
@@ -851,16 +762,9 @@ export function matchesCurrentModelLabel(requestedModel, currentModel) {
   if (!q || !cur) return false
   if (q === cur) return true
   if (AUTO_ALIASES.has(q) && AUTO_ALIASES.has(cur)) return true
-
-  // Never shortcut for non-auto semantic tier aliases without checking menu or fresh menu cache
   if (q.startsWith('@') || q.startsWith('tier:')) return false
-
-  // Never shortcut if the button only shows a generic family word like "Pro" or "Flash"
-  // while the caller requested a specific version/variant like "2.5 Pro" vs "3.1 Pro" or "2.5 Flash Thinking".
   if (GENERIC_FAMILY_LABELS.has(cur)) return false
 
-  // Only allow an optional leading "gemini" and/or version number before `cur` (e.g. "4 Neon" -> "Neon"),
-  // with NO extra trailing modifiers (so "4 Neon Thinking" will NOT falsely match "Neon").
   const curEscaped = cur.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   if (cur.length >= 3 && new RegExp(`^(?:gemini\\s+)?(?:\\d+(?:\\.\\d+)?\\s+)?${curEscaped}$`, 'i').test(q)) {
     return true
@@ -874,11 +778,8 @@ export function matchModelOption(requestedModel, options = []) {
     return { matched: null, disabled: false, ambiguous: false, candidates: [] }
   }
 
-  // 0. Explicit semantic tier alias (@coding, @deep, @fast, @auto, tier:...)
   const explicitTier = resolveSemanticTier(q, { allowImplicit: false })
-  if (explicitTier) {
-    return matchSemanticTier(explicitTier, options)
-  }
+  if (explicitTier) return matchSemanticTier(explicitTier, options)
 
   const normalized = options.map((opt) => {
     const title = normalizeToken(opt.title)
@@ -890,7 +791,6 @@ export function matchModelOption(requestedModel, options = []) {
     return { opt, title, subtitle, label, combined, shortSubtitle, shortTitle }
   })
 
-  // 1. Exact match on title / subtitle / short name
   let hits = normalized.filter(
     (x) =>
       x.title === q ||
@@ -900,24 +800,19 @@ export function matchModelOption(requestedModel, options = []) {
       x.label === q
   )
 
-  // 2. Word-boundary match (e.g. "carbon" inside "4 carbon", "2.5 pro" inside "gemini 2.5 pro")
   if (hits.length === 0) {
     const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const re = new RegExp(`(^|[\\s\\-_./])${escaped}($|[\\s\\-_./])`, 'i')
     hits = normalized.filter((x) => re.test(x.subtitle) || re.test(x.title))
   }
 
-  // 3. Substring fallback across title + subtitle (supports CJK descriptions like "深入分析", "程式編寫")
   if (hits.length === 0) {
     hits = normalized.filter((x) => x.combined.includes(q))
   }
 
-  // 4. Implicit semantic tier fallback (e.g. plain "coding", "deep", "fast" when no literal model has that name)
   if (hits.length === 0) {
     const implicitTier = resolveSemanticTier(q, { allowImplicit: true })
-    if (implicitTier) {
-      return matchSemanticTier(implicitTier, options)
-    }
+    if (implicitTier) return matchSemanticTier(implicitTier, options)
   }
 
   if (hits.length === 0) {
@@ -942,7 +837,6 @@ export function matchModelOption(requestedModel, options = []) {
   }
 }
 
-// Pure browser-side helpers serialized via Function.prototype.toString() (no template-escaping hazards)
 function browserReadVisibleModelOptions() {
   const selectors = [
     '[role="menuitemradio"][data-test-id^="bard-mode-option-"]',
@@ -989,7 +883,6 @@ function browserReadVisibleModelOptions() {
 }
 
 function browserClickModelPickerIfClosed() {
-  // If options are already visible on screen, do NOT click the button (clicking would toggle it closed!)
   const alreadyOpen = Array.from(
     document.querySelectorAll(
       '[role="menuitemradio"][data-test-id^="bard-mode-option-"], [data-test-id^="bard-mode-option-"], [role="menuitemradio"]'
@@ -1054,17 +947,17 @@ function browserClickModelOption(targetTestId, targetIndex) {
   return { clicked: false }
 }
 
-async function closeModelMenuIfOpen(cdp) {
+async function closeOverlayMenuIfOpen(cdp) {
   const closedViaBackdrop = await cdp
     .eval(
       `(() => {
-        const openItem = Array.from(
-          document.querySelectorAll('[role="menuitemradio"][data-test-id^="bard-mode-option-"], [data-test-id^="bard-mode-option-"], [role="menuitemradio"]')
+        const openMenu = Array.from(
+          document.querySelectorAll('[role="menuitemradio"], [role="menu"]')
         ).some((el) => {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         });
-        if (!openItem) return { wasOpen: false, closed: true };
+        if (!openMenu) return { wasOpen: false, closed: true };
         const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop');
         if (backdrop) {
           backdrop.click();
@@ -1102,7 +995,6 @@ async function openAndReadModelOptions(cdp, signal = null) {
   const opened = await cdp.eval(`(${browserClickModelPickerIfClosed.toString()})()`, {
     userGesture: true,
   })
-
   if (!opened?.ok) {
     return { ok: false, options: [], error: 'Model picker button was not found on the page.' }
   }
@@ -1120,7 +1012,6 @@ async function openAndReadModelOptions(cdp, signal = null) {
   if (options.length > 0) {
     cachedMenuSnapshot = { at: Date.now(), options }
   }
-
   return { ok: options.length > 0, options }
 }
 
@@ -1128,12 +1019,10 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
   if (!requestedModel || !String(requestedModel).trim()) {
     return { ok: true, switched: false, selectedModel: currentModel || null }
   }
-
   if (matchesCurrentModelLabel(requestedModel, currentModel)) {
     return { ok: true, switched: false, selectedModel: currentModel }
   }
 
-  // Zero-click fast path for semantic tiers (@coding / @deep / @fast / @auto) when menu was recently inspected
   const tier = resolveSemanticTier(requestedModel, { allowImplicit: true })
   if (
     tier &&
@@ -1153,7 +1042,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
 
   const menu = await openAndReadModelOptions(cdp, signal)
   if (!menu.ok) {
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     return {
       ok: false,
       status: 'model_picker_unavailable',
@@ -1170,7 +1059,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
 
   const { matched, disabled, ambiguous, candidates } = matchModelOption(requestedModel, menu.options)
   if (ambiguous) {
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     return {
       ok: false,
       status: 'model_ambiguous',
@@ -1182,7 +1071,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
   }
 
   if (!matched) {
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     return {
       ok: false,
       status: 'model_not_found',
@@ -1193,7 +1082,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
   }
 
   if (disabled) {
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     return {
       ok: false,
       status: 'model_disabled',
@@ -1205,7 +1094,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
   }
 
   if (matched.selected) {
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     return {
       ok: true,
       switched: false,
@@ -1219,7 +1108,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
   )
 
   if (!clickRes?.clicked) {
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     return {
       ok: false,
       status: 'model_switch_failed',
@@ -1227,7 +1116,6 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
     }
   }
 
-  // Wait up to 2.5s for picker button text to reflect the switch
   const deadline = Date.now() + 2500
   let updatedModel = currentModel
   let confirmed = false
@@ -1246,12 +1134,11 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
     }
   }
 
-  await closeModelMenuIfOpen(cdp)
+  await closeOverlayMenuIfOpen(cdp)
 
   if (!confirmed) {
-    // Re-open once briefly to check aria-checked in case button text uses a localized label
     const verifyMenu = await openAndReadModelOptions(cdp, signal)
-    await closeModelMenuIfOpen(cdp)
+    await closeOverlayMenuIfOpen(cdp)
     const nowChecked = verifyMenu.options.find(
       (o) => (matched.testId && o.testId === matched.testId) || o.label === matched.label
     )
@@ -1262,7 +1149,7 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
         requestedModel,
         matchedModel: matched.label,
         currentModel: updatedModel,
-        message: `Clicked model "${matched.label}", but Gemini Web stayed on "${updatedModel || 'unknown'}" (it may require an upgrade or be temporarily locked).`,
+        message: `Clicked model "${matched.label}", but Gemini Web stayed on "${updatedModel || 'unknown'}".`,
       }
     }
   }
@@ -1276,8 +1163,276 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
   }
 }
 
-export async function listModels({ port = DEFAULT_CDP_PORT, tabId = null, signal = null } = {}) {
-  return withLock(
+// --- Native Multimodal & Document Attachment Upload ---
+
+async function clearDraftAttachments(cdp, signal = null) {
+  const removed = await cdp.eval(
+    `(() => {
+      const btns = Array.from(document.querySelectorAll('uploader-file-preview button'));
+      let count = 0;
+      for (const b of btns) {
+        const r = b.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && !b.disabled) {
+          b.click();
+          count++;
+        }
+      }
+      return count;
+    })()`,
+    { userGesture: true }
+  )
+  if (removed > 0) await sleep(300, signal)
+}
+
+async function ensureHiddenFileInputsMounted(cdp, signal = null) {
+  const hasInputs = await cdp.eval(
+    `Boolean(document.querySelector('input[type="file"]'))`
+  )
+  if (hasInputs) return true
+
+  // Click the "+" ("Upload & tools") trigger once to mount lazy uploader inputs, then close menu
+  await cdp.eval(
+    `(() => {
+      const btn = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="上傳與工具"], button[aria-label*="上传与工具"]');
+      if (btn) btn.click();
+    })()`,
+    { userGesture: true }
+  )
+  await sleep(300, signal)
+  await closeOverlayMenuIfOpen(cdp)
+  return Boolean(await cdp.eval(`Boolean(document.querySelector('input[type="file"]'))`))
+}
+
+async function uploadAttachmentsToTab(cdp, { mediaFiles = [], docFiles = [] }, signal = null) {
+  const totalCount = mediaFiles.length + docFiles.length
+  if (totalCount === 0) return { ok: true, uploadedCount: 0 }
+
+  await clearDraftAttachments(cdp, signal)
+  const mounted = await ensureHiddenFileInputsMounted(cdp, signal)
+  if (!mounted) {
+    return {
+      ok: false,
+      status: 'upload_input_not_found',
+      message: 'Could not locate file upload inputs on Gemini Web (check if signed in).',
+    }
+  }
+
+  if (mediaFiles.length > 0) {
+    const res = await cdp.setFileInputFiles('input[type="file"][accept*="image"]', mediaFiles)
+    if (!res.ok) {
+      const fallback = await cdp.setFileInputFiles('input[type="file"]', mediaFiles)
+      if (!fallback.ok) {
+        return {
+          ok: false,
+          status: 'upload_input_not_found',
+          message: 'Could not attach image/media files to Gemini Web file input.',
+        }
+      }
+    }
+    await sleep(350, signal)
+  }
+
+  if (docFiles.length > 0) {
+    const res = await cdp.setFileInputFiles(
+      'input[type="file"]:not([accept*="image"])',
+      docFiles
+    )
+    if (!res.ok) {
+      const fallback = await cdp.setFileInputFiles('input[type="file"]', docFiles)
+      if (!fallback.ok) {
+        return {
+          ok: false,
+          status: 'upload_input_not_found',
+          message: 'Could not attach document/code files to Gemini Web file input.',
+        }
+      }
+    }
+    await sleep(350, signal)
+  }
+
+  // Wait up to 30s for all preview chips to appear and finish uploading
+  const uploadDeadline = Date.now() + 30000
+  while (Date.now() < uploadDeadline) {
+    await sleep(350, signal)
+    const st = await cdp.eval(PAGE_INSPECT_EXPR)
+    if (st.attachmentCount >= totalCount && !st.attachmentUploading) {
+      return { ok: true, uploadedCount: st.attachmentCount }
+    }
+  }
+
+  return {
+    ok: false,
+    status: 'upload_timeout',
+    message: `Timed out after 30s waiting for ${totalCount} attachment(s) to finish uploading in Gemini Web.`,
+  }
+}
+
+// --- Tab Navigation & Pool Allocation ---
+
+async function waitForReadyState(cdp, timeoutMs = 15000, signal = null) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const state = await cdp.eval(PAGE_INSPECT_EXPR)
+    if (state.authState !== 'loading') return state
+    await sleep(400, signal)
+  }
+  return cdp.eval(PAGE_INSPECT_EXPR)
+}
+
+async function openFreshChatInTab(cdp, signal = null) {
+  const clickedNew = await cdp.eval(
+    `(() => {
+      const selectors = [
+        'a[data-test-id="new-chat-button"]',
+        'button[data-test-id="new-chat-button"]',
+        'a[aria-label*="New chat" i]',
+        'button[aria-label*="New chat" i]',
+        'a[aria-label*="新对话"]',
+        'button[aria-label*="新对话"]',
+        'a[aria-label*="新增對話"]',
+        'button[aria-label*="新增對話"]',
+        'a[aria-label*="发起新对话"]',
+        'button[aria-label*="发起新对话"]',
+        'a[href="/app"]'
+      ];
+      for (const sel of selectors) {
+        for (const el of document.querySelectorAll(sel)) {
+          const r = el.getBoundingClientRect();
+          const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+          if (r.width > 0 && r.height > 0 && !disabled) {
+            el.click();
+            return { clicked: true, selector: sel };
+          }
+        }
+      }
+      return { clicked: false };
+    })()`,
+    { userGesture: true }
+  )
+
+  if (clickedNew?.clicked) {
+    const spaDeadline = Date.now() + 5000
+    while (Date.now() < spaDeadline) {
+      await sleep(350, signal)
+      const st = await cdp.eval(PAGE_INSPECT_EXPR)
+      if (st.responseCount === 0 && st.editorSelector) return st
+    }
+  }
+
+  await cdp.send('Page.navigate', { url: GEMINI_APP_URL })
+  await sleep(900, signal)
+  const navDeadline = Date.now() + 15000
+  while (Date.now() < navDeadline) {
+    const st = await cdp.eval(PAGE_INSPECT_EXPR).catch(() => null)
+    if (
+      st &&
+      st.readyState === 'complete' &&
+      (st.needsHuman || (st.editorSelector && st.responseCount === 0))
+    ) {
+      return st
+    }
+    await sleep(400, signal)
+  }
+  return waitForReadyState(cdp, 5000, signal)
+}
+
+async function acquirePooledTabSlot({
+  port = DEFAULT_CDP_PORT,
+  tabId = null,
+  taskId,
+  leaseTtlMs,
+  maxTabs = getMaxTabs(),
+  dataDir = DATA_DIR,
+  waitTimeoutMs = 180000,
+  signal = null,
+}) {
+  const deadline = Date.now() + waitTimeoutMs
+
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('Request cancelled')
+    const tabs = await listGeminiTabs(port)
+
+    // Case 1: Specific tab explicitly requested
+    if (tabId) {
+      const target = tabs.find((t) => t.id === tabId)
+      if (!target) throw new Error(`Gemini tab ${tabId} not found.`)
+      const claim = await tryAcquireTabLease(target.id, { taskId, ttlMs: leaseTtlMs, dataDir })
+      if (claim.acquired) {
+        return { target, freshlyCreated: false }
+      }
+      await sleep(500, signal)
+      continue
+    }
+
+    // Case 2: Try any idle existing Gemini tab first
+    const appTabs = [
+      ...tabs.filter((t) => t.url.includes('gemini.google.com/app')),
+      ...tabs.filter((t) => !t.url.includes('gemini.google.com/app')),
+    ]
+
+    for (const candidate of appTabs) {
+      const claim = await tryAcquireTabLease(candidate.id, { taskId, ttlMs: leaseTtlMs, dataDir })
+      if (!claim.acquired) continue
+
+      // Verify the user isn't manually running a generation in this unleased tab
+      const probeCdp = new CdpSession(candidate.wsUrl)
+      let busyInPage = false
+      try {
+        await probeCdp.connect(4000)
+        const st = await probeCdp.eval(PAGE_INSPECT_EXPR)
+        busyInPage = Boolean(st.isGenerating)
+      } catch {
+        busyInPage = false
+      } finally {
+        probeCdp.close()
+      }
+
+      if (!busyInPage) {
+        return { target: candidate, freshlyCreated: false }
+      }
+      await releaseTabLease(candidate.id, { taskId, dataDir })
+    }
+
+    // Case 3: All open tabs are busy, but pool has room (< maxTabs) -> spawn a new pooled tab
+    if (appTabs.length < maxTabs) {
+      const created = await createTab(GEMINI_APP_URL, port)
+      await sleep(1400, signal)
+      const refreshed = await listGeminiTabs(port)
+      const target = refreshed.find((t) => t.id === created.id) || {
+        id: created.id,
+        title: created.title,
+        url: created.url,
+        wsUrl: created.webSocketDebuggerUrl,
+      }
+      const claim = await tryAcquireTabLease(target.id, { taskId, ttlMs: leaseTtlMs, dataDir })
+      if (claim.acquired) {
+        await updateSafetyState((cur) => {
+          const managed = new Set(Array.isArray(cur.managedTabIds) ? cur.managedTabIds : [])
+          managed.add(target.id)
+          return { ...cur, managedTabIds: Array.from(managed) }
+        }, dataDir)
+        return { target, freshlyCreated: true }
+      }
+    }
+
+    // Case 4: Pool is at maxTabs capacity -> wait briefly for the earliest tab lease to free up
+    await sleep(600, signal)
+  }
+
+  throw new Error(
+    `Timed out waiting for a free Gemini tab slot (max concurrent tabs = ${maxTabs}).`
+  )
+}
+
+// --- Public Read-Only Inspection APIs ---
+
+export async function listModels({
+  port = DEFAULT_CDP_PORT,
+  tabId = null,
+  dataDir = DATA_DIR,
+  signal = null,
+} = {}) {
+  return withSendLock(
     async () => {
       try {
         await getCdpVersion(port)
@@ -1317,7 +1472,7 @@ export async function listModels({ port = DEFAULT_CDP_PORT, tabId = null, signal
           }
         }
         const menu = await openAndReadModelOptions(cdp, signal)
-        await closeModelMenuIfOpen(cdp)
+        await closeOverlayMenuIfOpen(cdp)
         return {
           ok: menu.ok,
           authState: state.authState,
@@ -1336,11 +1491,11 @@ export async function listModels({ port = DEFAULT_CDP_PORT, tabId = null, signal
         cdp.close()
       }
     },
-    { signal }
+    { dataDir, signal }
   )
 }
 
-export async function getStatus(port = DEFAULT_CDP_PORT) {
+export async function getStatus(port = DEFAULT_CDP_PORT, dataDir = DATA_DIR) {
   let version
   try {
     version = await getCdpVersion(port)
@@ -1354,13 +1509,14 @@ export async function getStatus(port = DEFAULT_CDP_PORT) {
     }
   }
 
-  const safety = await readSafetyState()
+  const safety = await readSafetyState(dataDir)
   const cooldownRemainingSec =
     safety.cooldownUntil && safety.cooldownUntil > Date.now()
       ? Math.ceil((safety.cooldownUntil - Date.now()) / 1000)
       : 0
 
   const tabs = await listGeminiTabs(port)
+  const maxTabs = getMaxTabs()
   if (tabs.length === 0) {
     return {
       ok: true,
@@ -1368,11 +1524,19 @@ export async function getStatus(port = DEFAULT_CDP_PORT) {
       port,
       browser: version.Browser,
       geminiTabCount: 0,
+      maxTabs,
+      busyTabCount: 0,
       authState: 'no_tab',
       loggedIn: false,
       cooldownRemainingSec,
       note: 'Chrome is running on port 9222, but no gemini.google.com tab is open. Call start_gemini_web_chrome to pop open the Gemini window and sign in.',
     }
+  }
+
+  let busyTabCount = 0
+  for (const t of tabs) {
+    const lease = await readTabLease(t.id, { dataDir })
+    if (lease) busyTabCount++
   }
 
   const target = tabs.find((t) => t.url.includes('gemini.google.com/app')) || tabs[0]
@@ -1386,6 +1550,8 @@ export async function getStatus(port = DEFAULT_CDP_PORT) {
       port,
       browser: version.Browser,
       geminiTabCount: tabs.length,
+      maxTabs,
+      busyTabCount,
       activeTab: { id: target.id, title: state.title, url: state.url },
       authState: state.authState,
       loggedIn: state.loggedIn,
@@ -1442,6 +1608,7 @@ export async function getLastReply({ port = DEFAULT_CDP_PORT, tabId = null } = {
       url: state.url,
       title: state.title,
       authState: state.authState,
+      currentModel: state.currentModel,
       isGenerating: state.isGenerating,
       responseCount: state.responseCount,
       reply: state.lastReply,
@@ -1451,424 +1618,591 @@ export async function getLastReply({ port = DEFAULT_CDP_PORT, tabId = null } = {
   }
 }
 
-export async function buildPromptWithContext(prompt, contextFiles = []) {
-  const cleanPrompt = String(prompt || '').replace(/\r\n/g, '\n')
-  if (!Array.isArray(contextFiles) || contextFiles.length === 0) return cleanPrompt
-  let totalBytes = 0
-  const blocks = []
+// --- Unified Submit + Poll + Sync Ask Engine (Zero Redundancy) ---
 
-  for (const rawPath of contextFiles) {
-    const absPath = resolve(String(rawPath))
-    if (isSensitiveFilePath(absPath)) {
-      throw new Error(
-        `Blocked sensitive file in context_files for security: ${absPath} (never send secrets/keys/.env to web chat)`
-      )
-    }
-    const st = await stat(absPath)
-    if (!st.isFile()) throw new Error(`context_files entry is not a file: ${absPath}`)
-    if (st.size > MAX_TOTAL_CONTEXT_BYTES) {
-      throw new Error(`File too large to inline (${st.size} bytes > ${MAX_TOTAL_CONTEXT_BYTES}): ${absPath}`)
-    }
-    const buf = await readFile(absPath)
-    if (buf.subarray(0, 4096).includes(0)) {
-      throw new Error(`Binary file cannot be inlined as text context: ${absPath}`)
-    }
-    totalBytes += buf.length
-    if (totalBytes > MAX_TOTAL_CONTEXT_BYTES) {
-      throw new Error(`Combined context_files exceed ${MAX_TOTAL_CONTEXT_BYTES} bytes limit.`)
-    }
-    const text = buf.toString('utf8').replace(/\r\n/g, '\n')
-    blocks.push(`=== File: ${basename(absPath)} (${absPath}) ===\n\`\`\`\n${text}\n\`\`\``)
-  }
-
-  return `${blocks.join('\n\n')}\n\n=== Request ===\n${cleanPrompt}`
-}
-
-async function waitForReadyState(cdp, timeoutMs = 15000, signal = null) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const state = await cdp.eval(PAGE_INSPECT_EXPR)
-    if (state.authState !== 'loading') return state
-    await sleep(400, signal)
-  }
-  return cdp.eval(PAGE_INSPECT_EXPR)
-}
-
-async function openFreshChatInTab(cdp, signal = null) {
-  // Prefer SPA "New chat" click to avoid full reload & keep experience natural
-  const clickedNew = await cdp.eval(`(() => {
-    const selectors = [
-      'a[data-test-id="new-chat-button"]',
-      'button[data-test-id="new-chat-button"]',
-      'a[aria-label*="New chat" i]',
-      'button[aria-label*="New chat" i]',
-      'a[aria-label*="新对话"]',
-      'button[aria-label*="新对话"]',
-      'a[aria-label*="发起新对话"]',
-      'button[aria-label*="发起新对话"]',
-      'a[href="/app"]'
-    ];
-    for (const sel of selectors) {
-      for (const el of document.querySelectorAll(sel)) {
-        const r = el.getBoundingClientRect();
-        const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
-        if (r.width > 0 && r.height > 0 && !disabled) {
-          el.click();
-          return { clicked: true, selector: sel };
-        }
-      }
-    }
-    return { clicked: false };
-  })()`)
-
-  if (clickedNew?.clicked) {
-    const spaDeadline = Date.now() + 5000
-    while (Date.now() < spaDeadline) {
-      await sleep(350, signal)
-      const st = await cdp.eval(PAGE_INSPECT_EXPR)
-      if (st.responseCount === 0 && st.editorSelector) return st
-    }
-  }
-
-  // Fallback to full navigation and wait until document load + fresh chat state settle
-  await cdp.send('Page.navigate', { url: GEMINI_APP_URL })
-  await sleep(900, signal)
-  const navDeadline = Date.now() + 15000
-  while (Date.now() < navDeadline) {
-    const st = await cdp.eval(PAGE_INSPECT_EXPR).catch(() => null)
-    if (
-      st &&
-      st.readyState === 'complete' &&
-      (st.needsHuman || (st.editorSelector && st.responseCount === 0))
-    ) {
-      return st
-    }
-    await sleep(400, signal)
-  }
-  return waitForReadyState(cdp, 5000, signal)
-}
-
-export async function askGemini({
+export async function submitGeminiTask({
   prompt,
-  contextFiles = [],
   model = null,
+  contextFiles = [],
+  contextDirs = [],
+  gitDiffCwd = null,
+  gitDiffBase = null,
+  gitDiffStaged = false,
+  attachFiles = [],
   newChat = false,
   allowGuest = false,
   timeoutSec = 180,
   port = DEFAULT_CDP_PORT,
   tabId = null,
+  dataDir = DATA_DIR,
   signal = null,
 }) {
-  if (!prompt || !String(prompt).trim()) {
-    throw new Error('prompt is required and cannot be empty.')
-  }
+  const payload = await prepareRequestPayload({
+    prompt,
+    contextFiles,
+    contextDirs,
+    gitDiffCwd,
+    gitDiffBase,
+    gitDiffStaged,
+    attachFiles,
+    tempDir: join(dataDir, 'tmp-uploads'),
+  })
 
-  const fullPrompt = await buildPromptWithContext(String(prompt), contextFiles)
   const timeoutMs = Math.max(15, Math.min(600, Number(timeoutSec) || 180)) * 1000
+  const leaseTtlMs = timeoutMs + 45000
+  const taskId = generateTaskId()
+  let leasedTabId = null
+  let keepLease = false
 
-  return withLock(
-    async () => {
-      // 1. Check circuit-breaker cooldown & minimum inter-request pacing
-      const safety = await readSafetyState()
-      const now = Date.now()
-      if (safety.cooldownUntil && safety.cooldownUntil > now) {
-        const retryAfterSec = Math.ceil((safety.cooldownUntil - now) / 1000)
-        return {
-          ok: false,
-          status: safety.cooldownReason || 'cooldown',
-          retryAfterSec,
-          message: `Safety circuit breaker active (${safety.cooldownReason || 'cooldown'}): waiting ${retryAfterSec}s before sending automated requests to protect your Google account.`,
-        }
-      }
+  try {
+    try {
+      await getCdpVersion(port)
+    } catch {
+      throw new Error(
+        `Chrome CDP is not running on 127.0.0.1:${port}. Call start_gemini_web_chrome (or run "gemini-web-bot start-chrome") and sign in to https://gemini.google.com/app first.`
+      )
+    }
 
-      if (safety.lastRequestAt && now - safety.lastRequestAt < MIN_REQUEST_INTERVAL_MS) {
-        await sleep(MIN_REQUEST_INTERVAL_MS - (now - safety.lastRequestAt), signal)
-      }
+    // 1. Claim an idle tab slot from the pool (up to GEMINI_MAX_TABS, default 2)
+    const slot = await acquirePooledTabSlot({
+      port,
+      tabId,
+      taskId,
+      leaseTtlMs,
+      dataDir,
+      signal,
+    })
+    leasedTabId = slot.target.id
 
-      // 2. Verify CDP is running
-      try {
-        await getCdpVersion(port)
-      } catch {
-        throw new Error(
-          `Chrome CDP is not running on 127.0.0.1:${port}. Call start_gemini_web_chrome (or run "gemini-web-bot start-chrome") and sign in to https://gemini.google.com/app first.`
-        )
-      }
-
-      const target = await resolveGeminiTab({ port, tabId, autoOpen: true })
-      const cdp = new CdpSession(target.wsUrl)
-      try {
-        await cdp.connect()
-
-        let state = newChat
-          ? await openFreshChatInTab(cdp, signal)
-          : await waitForReadyState(cdp, 15000, signal)
-
-        if (state.authState === 'captcha') {
-          await writeSafetyState({
-            cooldownUntil: Date.now() + CAPTCHA_COOLDOWN_MS,
-            cooldownReason: 'captcha',
-          })
-          await activateTab(target.id, port).catch(() => {})
+    // 2. Acquire short-lived global send.lock (~3-6s) for anti-ban pacing & clean dispatch
+    return await withSendLock(
+      async () => {
+        const safety = await readSafetyState(dataDir)
+        const now = Date.now()
+        if (safety.cooldownUntil && safety.cooldownUntil > now) {
+          const retryAfterSec = Math.ceil((safety.cooldownUntil - now) / 1000)
           return {
             ok: false,
-            status: 'needs_human',
-            authState: 'captcha',
-            url: state.url,
-            message:
-              'Google displayed a CAPTCHA / verification prompt in the debug Chrome window. Ask the user (via hand_to_user) to solve it manually before retrying.',
+            status: safety.cooldownReason || 'cooldown',
+            retryAfterSec,
+            message: `Safety circuit breaker active (${safety.cooldownReason || 'cooldown'}): waiting ${retryAfterSec}s before sending automated requests to protect your Google account.`,
           }
         }
 
-        if (state.authState === 'auth_wall' || (state.authState === 'guest' && !allowGuest)) {
-          await activateTab(target.id, port).catch(() => {})
-          return {
-            ok: false,
-            status: 'needs_login',
-            authState: state.authState,
-            url: state.url,
-            message:
-              state.authState === 'guest'
-                ? 'Gemini Web is currently in signed-out Guest mode ("Sign in" button is visible), so your Google account quota is not active. Ask the user (via hand_to_user) to click "Sign in" in the debug Chrome window on port 9222, then retry.'
-                : 'Gemini Web is not signed in. Ask the user (via hand_to_user) to sign in manually in the debug Chrome window on port 9222, then retry.',
-          }
+        if (safety.lastRequestAt && now - safety.lastRequestAt < MIN_REQUEST_INTERVAL_MS) {
+          await sleep(MIN_REQUEST_INTERVAL_MS - (now - safety.lastRequestAt), signal)
         }
 
-        if (!state.editorSelector) {
-          return {
-            ok: false,
-            status: 'editor_not_found',
-            authState: state.authState,
-            url: state.url,
-            message: 'Gemini input editor was not found on the page. Run "gemini-web-bot debug-dom" to inspect.',
-          }
-        }
+        const cdp = new CdpSession(slot.target.wsUrl)
+        try {
+          await cdp.connect()
 
-        if (state.isGenerating) {
-          return {
-            ok: false,
-            status: 'busy',
-            url: state.url,
-            message:
-              'Gemini Web is currently generating a response in this tab. Wait for it to finish or pass new_chat=true.',
-          }
-        }
+          let state =
+            newChat && !slot.freshlyCreated
+              ? await openFreshChatInTab(cdp, signal)
+              : await waitForReadyState(cdp, 15000, signal)
 
-        // Optional model switch (runs after newChat navigation so the requested model sticks)
-        let activeModel = state.currentModel
-        if (model && String(model).trim()) {
-          const sw = await selectModelInTab(cdp, String(model).trim(), state.currentModel, signal)
-          if (!sw.ok) {
+          if (state.authState === 'captcha') {
+            await updateSafetyState(
+              {
+                cooldownUntil: Date.now() + CAPTCHA_COOLDOWN_MS,
+                cooldownReason: 'captcha',
+              },
+              dataDir
+            )
+            await activateTab(slot.target.id, port).catch(() => {})
             return {
               ok: false,
-              ...sw,
+              status: 'needs_human',
+              authState: 'captcha',
               url: state.url,
+              message:
+                'Google displayed a CAPTCHA / verification prompt in the debug Chrome window. Ask the user (via hand_to_user) to solve it manually before retrying.',
             }
           }
-          activeModel = sw.selectedModel || activeModel
-          if (sw.switched) {
-            await sleep(250, signal)
-            state = await cdp.eval(PAGE_INSPECT_EXPR)
-            activeModel = state.currentModel || activeModel
-          }
-        }
 
-        const baselineCount = state.responseCount
-        const baselineLastReply = state.lastReply
-
-        // 3. Focus editor and clear any leftover draft
-        const focusRes = await cdp.eval(
-          `(() => {
-            const selectors = [
-              'rich-textarea .ql-editor[contenteditable="true"]',
-              'div.ql-editor[contenteditable="true"]',
-              'rich-textarea [contenteditable="true"]',
-              'div[role="textbox"][contenteditable="true"]',
-              '[role="textbox"][contenteditable="true"]',
-              'textarea[placeholder]'
-            ];
-            for (const sel of selectors) {
-              const el = document.querySelector(sel);
-              if (!el) continue;
-              const r = el.getBoundingClientRect();
-              if (r.width === 0 || r.height === 0) continue;
-              el.focus();
-              if (el.tagName === 'TEXTAREA') {
-                el.value = '';
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-              } else {
-                const range = document.createRange();
-                range.selectNodeContents(el);
-                const selObj = window.getSelection();
-                selObj.removeAllRanges();
-                selObj.addRange(range);
-                document.execCommand('delete', false);
-              }
-              return { ok: true, selector: sel };
+          if (state.authState === 'auth_wall' || (state.authState === 'guest' && !allowGuest)) {
+            await activateTab(slot.target.id, port).catch(() => {})
+            return {
+              ok: false,
+              status: 'needs_login',
+              authState: state.authState,
+              url: state.url,
+              message:
+                state.authState === 'guest'
+                  ? 'Gemini Web is currently in signed-out Guest mode ("Sign in" button is visible), so your Google account quota is not active. Ask the user (via hand_to_user) to click "Sign in" in the debug Chrome window on port 9222, then retry.'
+                  : 'Gemini Web is not signed in. Ask the user (via hand_to_user) to sign in manually in the debug Chrome window on port 9222, then retry.',
             }
-            return { ok: false };
-          })()`,
-          { userGesture: true }
-        )
+          }
 
-        if (!focusRes?.ok) {
-          throw new Error('Could not focus Gemini input box. Run "gemini-web-bot debug-dom" to inspect selectors.')
-        }
+          if (!state.editorSelector) {
+            return {
+              ok: false,
+              status: 'editor_not_found',
+              authState: state.authState,
+              url: state.url,
+              message: 'Gemini input editor was not found on the page. Run "gemini-web-bot debug-dom" to inspect.',
+            }
+          }
 
-        await sleep(180, signal)
+          if (state.isGenerating) {
+            return {
+              ok: false,
+              status: 'busy',
+              url: state.url,
+              message:
+                'Gemini Web is currently generating a response in this tab. Wait for it to finish or pass new_chat=true.',
+            }
+          }
 
-        // 4. Insert text via CDP Input.insertText (handles multi-line & CJK without touching system clipboard)
-        await cdp.send('Input.insertText', { text: fullPrompt }, 30000)
+          // 3. Optional model/tier switch
+          let activeModel = state.currentModel
+          if (model && String(model).trim()) {
+            const sw = await selectModelInTab(cdp, String(model).trim(), state.currentModel, signal)
+            if (!sw.ok) return { ok: false, ...sw, url: state.url }
+            activeModel = sw.selectedModel || activeModel
+            if (sw.switched) {
+              await sleep(250, signal)
+              state = await cdp.eval(PAGE_INSPECT_EXPR)
+              activeModel = state.currentModel || activeModel
+            }
+          }
 
-        // Natural human-like pause (350–700ms) + wait up to 2.5s for Angular/Quill to enable Send button
-        const jitterMs = 350 + Math.floor(Math.random() * 350)
-        await sleep(jitterMs, signal)
+          const baselineCount = state.responseCount
+          const baselineLastReply = state.lastReply
 
-        let clicked = { clicked: false }
-        const sendWaitDeadline = Date.now() + 2500
-        while (Date.now() < sendWaitDeadline) {
-          clicked = await cdp.eval(
+          // 4. Upload native attachments (images, PDFs, or auto-bundled >30 KiB context .md)
+          const uploadRes = await uploadAttachmentsToTab(
+            cdp,
+            { mediaFiles: payload.mediaFiles, docFiles: payload.docFiles },
+            signal
+          )
+          if (!uploadRes.ok) {
+            return { ok: false, ...uploadRes, url: state.url }
+          }
+
+          // 5. Focus editor, clear draft text, type prompt, and click Send
+          const focusRes = await cdp.eval(
             `(() => {
               const selectors = [
-                'button[data-test-id="send-button"]',
-                'button.send-button',
-                'button[aria-label="Send message"]',
-                'button[aria-label="Send"]',
-                'button[aria-label*="发送"]',
-                'button[aria-label*="Send" i]',
-                'button[mattooltip*="Send" i]',
-                'button[mattooltip*="发送"]'
+                'rich-textarea .ql-editor[contenteditable="true"]',
+                'div.ql-editor[contenteditable="true"]',
+                'rich-textarea [contenteditable="true"]',
+                'div[role="textbox"][contenteditable="true"]',
+                '[role="textbox"][contenteditable="true"]',
+                'textarea[placeholder]'
               ];
               for (const sel of selectors) {
-                for (const el of document.querySelectorAll(sel)) {
-                  const r = el.getBoundingClientRect();
-                  const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
-                  if (r.width > 0 && r.height > 0 && !disabled) {
-                    el.click();
-                    return { clicked: true, selector: sel };
-                  }
+                const el = document.querySelector(sel);
+                if (!el) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                el.focus();
+                if (el.tagName === 'TEXTAREA') {
+                  el.value = '';
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                } else {
+                  const range = document.createRange();
+                  range.selectNodeContents(el);
+                  const selObj = window.getSelection();
+                  selObj.removeAllRanges();
+                  selObj.addRange(range);
+                  document.execCommand('delete', false);
                 }
+                return { ok: true, selector: sel };
               }
-              return { clicked: false };
+              return { ok: false };
             })()`,
             { userGesture: true }
           )
-          if (clicked?.clicked) break
-          await sleep(200, signal)
-        }
 
-        if (!clicked?.clicked) {
-          await cdp.send('Input.dispatchKeyEvent', {
-            type: 'keyDown',
-            key: 'Enter',
-            code: 'Enter',
-            windowsVirtualKeyCode: 13,
-            nativeVirtualKeyCode: 13,
-          })
-          await cdp.send('Input.dispatchKeyEvent', {
-            type: 'keyUp',
-            key: 'Enter',
-            code: 'Enter',
-            windowsVirtualKeyCode: 13,
-            nativeVirtualKeyCode: 13,
-          })
-        }
-
-        await writeSafetyState({ lastRequestAt: Date.now() })
-
-        // 5. Poll until generation starts and cleanly settles
-        const startTime = Date.now()
-        const deadline = startTime + timeoutMs
-        let sawActivity = false
-        let lastSeenText = ''
-        let stableSince = 0
-
-        while (Date.now() < deadline) {
-          await sleep(650, signal)
-          const cur = await cdp.eval(PAGE_INSPECT_EXPR)
-
-          if (cur.authState === 'captcha' || cur.authState === 'auth_wall') {
-            if (cur.authState === 'captcha') {
-              await writeSafetyState({
-                cooldownUntil: Date.now() + CAPTCHA_COOLDOWN_MS,
-                cooldownReason: 'captcha',
-              })
-            }
-            return {
-              ok: false,
-              status: cur.authState === 'captcha' ? 'needs_human' : 'needs_login',
-              authState: cur.authState,
-              url: cur.url,
-              message: 'Session redirected to login or CAPTCHA verification during generation.',
-            }
+          if (!focusRes?.ok) {
+            throw new Error('Could not focus Gemini input box. Run "gemini-web-bot debug-dom" to inspect selectors.')
           }
 
-          const hasNewResponse =
-            cur.responseCount > baselineCount ||
-            (cur.lastReply.length > 0 && cur.lastReply !== baselineLastReply)
+          await sleep(160, signal)
+          await cdp.send('Input.insertText', { text: payload.promptText }, 30000)
 
-          if (cur.isGenerating || hasNewResponse || !cur.hasDraft) {
-            if (cur.isGenerating || hasNewResponse) sawActivity = true
-          }
+          const jitterMs = 350 + Math.floor(Math.random() * 300)
+          await sleep(jitterMs, signal)
 
-          if (sawActivity && hasNewResponse) {
-            const text = cur.lastReply || ''
-            if (cur.isGenerating) {
-              lastSeenText = text
-              stableSince = 0
-            } else if (text.length > 0) {
-              if (text === lastSeenText) {
-                if (!stableSince) stableSince = Date.now()
-                // Settle faster (1.6s) once Gemini renders its message footer actions (Copy/Thumb),
-                // or 2.6s text-stability fallback otherwise.
-                const requiredStableMs = cur.lastHasFooterActions ? 1600 : 2600
-                if (Date.now() - stableSince >= requiredStableMs) {
-                  if (cur.rateLimited) {
-                    await writeSafetyState({
-                      cooldownUntil: Date.now() + RATE_LIMIT_COOLDOWN_MS,
-                      cooldownReason: 'rate_limited',
-                    })
-                  }
-                  return {
-                    ok: true,
-                    status: cur.rateLimited ? 'rate_limited' : 'done',
-                    model: cur.currentModel || activeModel || null,
-                    url: cur.url,
-                    title: cur.title,
-                    elapsedSec: Number(((Date.now() - startTime) / 1000).toFixed(1)),
-                    reply: text,
+          let clicked = { clicked: false }
+          const sendWaitDeadline = Date.now() + 2500
+          while (Date.now() < sendWaitDeadline) {
+            clicked = await cdp.eval(
+              `(() => {
+                const selectors = [
+                  'button[data-test-id="send-button"]',
+                  'button.send-button',
+                  'button[aria-label="Send message"]',
+                  'button[aria-label="Send"]',
+                  'button[aria-label*="傳送"]',
+                  'button[aria-label*="发送"]',
+                  'button[aria-label*="Send" i]',
+                  'button[mattooltip*="傳送"]',
+                  'button[mattooltip*="发送"]',
+                  'button[mattooltip*="Send" i]'
+                ];
+                for (const sel of selectors) {
+                  for (const el of document.querySelectorAll(sel)) {
+                    const r = el.getBoundingClientRect();
+                    const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+                    if (r.width > 0 && r.height > 0 && !disabled) {
+                      el.click();
+                      return { clicked: true, selector: sel };
+                    }
                   }
                 }
-              } else {
-                lastSeenText = text
-                stableSince = Date.now()
+                return { clicked: false };
+              })()`,
+              { userGesture: true }
+            )
+            if (clicked?.clicked) break
+            await sleep(200, signal)
+          }
+
+          if (!clicked?.clicked) {
+            await cdp.send('Input.dispatchKeyEvent', {
+              type: 'keyDown',
+              key: 'Enter',
+              code: 'Enter',
+              windowsVirtualKeyCode: 13,
+              nativeVirtualKeyCode: 13,
+            })
+            await cdp.send('Input.dispatchKeyEvent', {
+              type: 'keyUp',
+              key: 'Enter',
+              code: 'Enter',
+              windowsVirtualKeyCode: 13,
+              nativeVirtualKeyCode: 13,
+            })
+          }
+
+          const submittedAt = Date.now()
+          await updateSafetyState({ lastRequestAt: submittedAt }, dataDir)
+
+          const taskRecord = {
+            taskId,
+            status: 'running',
+            port,
+            tabId: slot.target.id,
+            url: state.url,
+            model: activeModel || null,
+            baselineCount,
+            baselineLastReply,
+            packedAsAttachment: payload.packedAsAttachment,
+            attachedCount: payload.mediaFiles.length + payload.docFiles.length,
+            createdAt: submittedAt,
+            deadlineAt: submittedAt + timeoutMs,
+            timeoutSec: Math.round(timeoutMs / 1000),
+          }
+          await saveTaskRecord(taskRecord, dataDir)
+          keepLease = true
+
+          return {
+            ok: true,
+            status: 'submitted',
+            taskId,
+            tabId: slot.target.id,
+            model: activeModel || null,
+            url: state.url,
+            packedAsAttachment: payload.packedAsAttachment,
+            contextBytes: payload.contextBytes,
+            attachedCount: taskRecord.attachedCount,
+          }
+        } finally {
+          cdp.close()
+        }
+      },
+      { dataDir, signal }
+    )
+  } finally {
+    // Always delete temporary auto-bundled .md context files right after upload/dispatch
+    for (const f of payload.cleanupFiles) {
+      await unlink(f).catch(() => {})
+    }
+    if (!keepLease && leasedTabId) {
+      await releaseTabLease(leasedTabId, { taskId, dataDir })
+    }
+  }
+}
+
+export async function pollGeminiTask({
+  taskId,
+  waitSec = 0,
+  port = null,
+  dataDir = DATA_DIR,
+  signal = null,
+}) {
+  if (!taskId || !String(taskId).trim()) {
+    throw new Error('task_id is required.')
+  }
+
+  const task = await getTaskRecord(String(taskId).trim(), dataDir)
+  if (!task) {
+    return {
+      ok: false,
+      status: 'task_not_found',
+      taskId,
+      message: `Task "${taskId}" was not found in local task registry.`,
+    }
+  }
+
+  // Return cached terminal states immediately
+  if (task.status === 'done' || task.status === 'rate_limited') {
+    return {
+      ok: true,
+      status: task.status,
+      taskId: task.taskId,
+      tabId: task.tabId,
+      model: task.model || null,
+      url: task.url,
+      title: task.title || '',
+      elapsedSec: task.elapsedSec || 0,
+      packedAsAttachment: Boolean(task.packedAsAttachment),
+      attachedCount: task.attachedCount || 0,
+      reply: task.reply || '',
+    }
+  }
+  if (task.status !== 'running') {
+    return {
+      ok: false,
+      status: task.status,
+      taskId: task.taskId,
+      tabId: task.tabId,
+      url: task.url,
+      partialReply: task.partialReply || '',
+      message: task.message || `Task ended with status "${task.status}".`,
+    }
+  }
+
+  const targetPort = port || task.port || DEFAULT_CDP_PORT
+  const tabs = await listGeminiTabs(targetPort)
+  const target = tabs.find((t) => t.id === task.tabId)
+  if (!target) {
+    await releaseTabLease(task.tabId, { taskId: task.taskId, dataDir })
+    const errRes = {
+      status: 'tab_closed',
+      message: `Gemini tab ${task.tabId} for task ${task.taskId} was closed before completion.`,
+    }
+    await updateTaskRecord(task.taskId, errRes, dataDir)
+    return { ok: false, taskId: task.taskId, tabId: task.tabId, ...errRes }
+  }
+
+  const maxWaitMs = Math.max(0, Math.min(600, Number(waitSec) || 0)) * 1000
+  const pollWindowEnd = Math.min(Date.now() + maxWaitMs, task.deadlineAt || Date.now() + 180000)
+
+  const cdp = new CdpSession(target.wsUrl)
+  try {
+    await cdp.connect()
+
+    let sawActivity = Boolean(task.sawActivity)
+    let lastSeenText = task.lastSeenText || ''
+    let stableSince = task.stableSince || 0
+    let firstPass = true
+
+    while (true) {
+      if (!firstPass) {
+        await sleep(550, signal)
+      }
+      firstPass = false
+
+      const cur = await cdp.eval(PAGE_INSPECT_EXPR)
+      const now = Date.now()
+      const elapsedSec = Number(((now - task.createdAt) / 1000).toFixed(1))
+
+      if (cur.authState === 'captcha' || cur.authState === 'auth_wall') {
+        if (cur.authState === 'captcha') {
+          await updateSafetyState(
+            {
+              cooldownUntil: now + CAPTCHA_COOLDOWN_MS,
+              cooldownReason: 'captcha',
+            },
+            dataDir
+          )
+        }
+        await releaseTabLease(task.tabId, { taskId: task.taskId, dataDir })
+        const status = cur.authState === 'captcha' ? 'needs_human' : 'needs_login'
+        const message = 'Session redirected to login or CAPTCHA verification during generation.'
+        await updateTaskRecord(task.taskId, { status, url: cur.url, message }, dataDir)
+        return {
+          ok: false,
+          status,
+          taskId: task.taskId,
+          tabId: task.tabId,
+          authState: cur.authState,
+          url: cur.url,
+          message,
+        }
+      }
+
+      const hasNewResponse =
+        cur.responseCount > task.baselineCount ||
+        (cur.lastReply.length > 0 && cur.lastReply !== task.baselineLastReply)
+
+      if (cur.isGenerating || hasNewResponse) {
+        sawActivity = true
+      }
+
+      if (sawActivity && hasNewResponse) {
+        const text = cur.lastReply || ''
+        if (cur.isGenerating) {
+          lastSeenText = text
+          stableSince = 0
+        } else if (text.length > 0) {
+          // If waitSec === 0 (instant poll) and footer actions are already rendered with stop button gone,
+          // verify once over a brief 400ms check so single-shot poll doesn't require two manual calls.
+          if (maxWaitMs === 0 && cur.lastHasFooterActions && !stableSince) {
+            await sleep(400, signal)
+            const recheck = await cdp.eval(PAGE_INSPECT_EXPR)
+            if (!recheck.isGenerating && recheck.lastReply === text) {
+              stableSince = now - 1200
+              lastSeenText = text
+            }
+          }
+
+          if (text === lastSeenText) {
+            if (!stableSince) stableSince = now
+            // Reduced from 1600ms -> 1000ms when Gemini's footer action bar (Copy/Thumb) is already rendered
+            const requiredStableMs = cur.lastHasFooterActions ? 1000 : 2200
+            if (now - stableSince >= requiredStableMs) {
+              if (cur.rateLimited) {
+                await updateSafetyState(
+                  {
+                    cooldownUntil: now + RATE_LIMIT_COOLDOWN_MS,
+                    cooldownReason: 'rate_limited',
+                  },
+                  dataDir
+                )
+              }
+              await releaseTabLease(task.tabId, { taskId: task.taskId, dataDir })
+              const finalStatus = cur.rateLimited ? 'rate_limited' : 'done'
+              const finalModel = cur.currentModel || task.model || null
+              await updateTaskRecord(
+                task.taskId,
+                {
+                  status: finalStatus,
+                  model: finalModel,
+                  url: cur.url,
+                  title: cur.title,
+                  elapsedSec,
+                  reply: text,
+                },
+                dataDir
+              )
+              return {
+                ok: true,
+                status: finalStatus,
+                taskId: task.taskId,
+                tabId: task.tabId,
+                model: finalModel,
+                url: cur.url,
+                title: cur.title,
+                elapsedSec,
+                packedAsAttachment: Boolean(task.packedAsAttachment),
+                attachedCount: task.attachedCount || 0,
+                reply: text,
               }
             }
-          }
-
-          if (!sawActivity && Date.now() - startTime > 16000) {
-            return {
-              ok: false,
-              status: 'send_not_detected',
-              url: cur.url,
-              message:
-                'Prompt was typed, but no Gemini response started within 16s. Check the debug Chrome window or run "gemini-web-bot debug-dom".',
-            }
+          } else {
+            lastSeenText = text
+            stableSince = now
           }
         }
+      }
 
-        const finalState = await cdp.eval(PAGE_INSPECT_EXPR).catch(() => null)
+      // Detect stuck send (no generation activity within 18s of submission)
+      if (!sawActivity && now - task.createdAt > 18000) {
+        await releaseTabLease(task.tabId, { taskId: task.taskId, dataDir })
+        const message =
+          'Prompt was typed, but no Gemini response started within 18s. Check the debug Chrome window or run "gemini-web-bot debug-dom".'
+        await updateTaskRecord(
+          task.taskId,
+          { status: 'send_not_detected', url: cur.url, message },
+          dataDir
+        )
+        return {
+          ok: false,
+          status: 'send_not_detected',
+          taskId: task.taskId,
+          tabId: task.tabId,
+          url: cur.url,
+          message,
+        }
+      }
+
+      // Check overall task deadline
+      if (task.deadlineAt && now >= task.deadlineAt) {
+        await releaseTabLease(task.tabId, { taskId: task.taskId, dataDir })
+        const partialReply = cur.lastReply || lastSeenText || ''
+        const message = `Timed out after ${task.timeoutSec || 180}s while waiting for Gemini. Call get_gemini_web_last_reply (with tab_id="${task.tabId}") shortly to fetch the completed answer.`
+        await updateTaskRecord(
+          task.taskId,
+          { status: 'timeout', url: cur.url, elapsedSec, partialReply, message },
+          dataDir
+        )
         return {
           ok: false,
           status: 'timeout',
-          url: finalState?.url || target.url,
-          elapsedSec: Number(((Date.now() - startTime) / 1000).toFixed(1)),
-          partialReply: finalState?.lastReply || lastSeenText || '',
-          message: `Timed out after ${timeoutSec}s while waiting for Gemini. Call get_gemini_web_last_reply shortly to fetch the completed answer.`,
+          taskId: task.taskId,
+          tabId: task.tabId,
+          url: cur.url,
+          elapsedSec,
+          partialReply,
+          message,
         }
-      } finally {
-        cdp.close()
       }
-    },
-    { signal }
-  )
+
+      // Check caller's poll window (`waitSec` expired while task is still actively generating)
+      if (now >= pollWindowEnd) {
+        await updateTaskRecord(
+          task.taskId,
+          { sawActivity, lastSeenText, stableSince, url: cur.url },
+          dataDir
+        )
+        const liveText = cur.lastReply || lastSeenText || ''
+        return {
+          ok: true,
+          status: 'running',
+          taskId: task.taskId,
+          tabId: task.tabId,
+          model: cur.currentModel || task.model || null,
+          url: cur.url,
+          elapsedSec,
+          isGenerating: cur.isGenerating,
+          partialChars: liveText.length,
+          partialPreview: liveText.slice(-300),
+        }
+      }
+    }
+  } finally {
+    cdp.close()
+  }
+}
+
+// Synchronous convenience wrapper — 100% composed from submitGeminiTask + pollGeminiTask (zero duplicated logic)
+export async function askGemini(options = {}) {
+  const timeoutSec = Math.max(15, Math.min(600, Number(options.timeoutSec) || 180))
+  const dataDir = options.dataDir || DATA_DIR
+  const sub = await submitGeminiTask({ ...options, timeoutSec, dataDir })
+  if (!sub.ok) return sub
+
+  try {
+    return await pollGeminiTask({
+      taskId: sub.taskId,
+      waitSec: timeoutSec,
+      port: options.port || DEFAULT_CDP_PORT,
+      dataDir,
+      signal: options.signal || null,
+    })
+  } catch (err) {
+    // Release tab lease cleanly on AbortSignal cancellation
+    await releaseTabLease(sub.tabId, { taskId: sub.taskId, dataDir })
+    await updateTaskRecord(
+      sub.taskId,
+      { status: 'cancelled', message: String(err?.message || err) },
+      dataDir
+    ).catch(() => {})
+    throw err
+  }
 }
