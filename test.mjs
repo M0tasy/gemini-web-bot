@@ -46,11 +46,17 @@ test('buildPromptWithContext inlines text files and rejects sensitive or binary 
   }
 })
 
-test('matchesCurrentModelLabel and matchModelOption match English, CJK, and disabled models cleanly', () => {
+test('matchesCurrentModelLabel and matchModelOption match English, CJK, disabled, and reject ambiguous/variant false positives', () => {
   assert.equal(matchesCurrentModelLabel('Neon', 'Neon'), true)
   assert.equal(matchesCurrentModelLabel('4 neon', 'Neon'), true)
+  assert.equal(matchesCurrentModelLabel('Gemini 4 Neon', 'Neon'), true)
   assert.equal(matchesCurrentModelLabel('auto', '自動'), true)
   assert.equal(matchesCurrentModelLabel('Carbon', 'Neon'), false)
+  // Must NOT falsely shortcut when trailing variant or version differs
+  assert.equal(matchesCurrentModelLabel('4 Neon Thinking', 'Neon'), false)
+  assert.equal(matchesCurrentModelLabel('2.5 Flash Thinking', '2.5 Flash'), false)
+  assert.equal(matchesCurrentModelLabel('2.5 Pro', 'Pro'), false)
+  assert.equal(matchesCurrentModelLabel('3.1 Pro', 'Pro'), false)
 
   const options = [
     { index: 0, testId: 'opt-auto', title: '自動', subtitle: '根據需求調整回覆', label: '自動 (根據需求調整回覆)', selected: false, disabled: false },
@@ -67,6 +73,12 @@ test('matchesCurrentModelLabel and matchModelOption match English, CJK, and disa
   assert.equal(matchModelOption('深入分析', options).matched?.testId, 'opt-n')
   assert.equal(matchModelOption('Ultra', options).disabled, true)
   assert.equal(matchModelOption('nonexistent-model', options).matched, null)
+
+  // Ambiguous bare query ("4") matches Hydrogen, Neon, Carbon, Ultra -> must flag ambiguous instead of picking Hydrogen
+  const amb = matchModelOption('4', options)
+  assert.equal(amb.matched, null)
+  assert.equal(amb.ambiguous, true)
+  assert.equal(amb.candidates.length, 4)
 })
 
 test('MCP handler supports initialize, tools/list, list_gemini_web_models, model arg, batch, and cancellation', async () => {
