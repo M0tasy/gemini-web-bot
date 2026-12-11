@@ -227,8 +227,15 @@ Please understand the boundaries honestly before using this tool:
 2. **Design Choices to Minimize Risk**:
    - **Zero credential harvesting**: Never extracts cookies, OAuth tokens, or passwords; never proxies traffic to third-party servers.
    - **Human-in-the-loop red lines**: Never automates Google sign-in or CAPTCHA solving; stops immediately and asks you to handle them manually.
-   - **Low-frequency personal assistance**: Serialized single-tab execution with pacing and automatic cooldown circuit breakers.
+   - **Low-frequency personal assistance**: Short send pacing (`>=4s`) + capped 2–3 tab pool + automatic cooldown circuit breakers.
 3. **Best Practices**: Use strictly for personal, human-paced assistance (architecture, reviews, deep reading). Do **not** run 24/7 high-frequency automated loops. If you require zero ToS ambiguity for unattended workloads, use an official Gemini API key or sign into a dedicated secondary Google account in the isolated Chrome profile.
+
+---
+
+## Co-creators
+
+- [@M0tasy](https://github.com/M0tasy)
+- [@ianchenyj](https://github.com/ianchenyj)
 
 ---
 
