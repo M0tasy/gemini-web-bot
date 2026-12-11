@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-bot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency local MCP server & CLI that connects Mira, Claude Code, Cursor, or Antigravity to your signed-in Gemini Web session via loopback Chrome CDP — no HTTPS tunnel, no Developer Mode, no cookie scraping.",
   "type": "module",
   "license": "MIT",

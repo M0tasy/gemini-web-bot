@@ -15,7 +15,7 @@ import {
 
 export const SERVER_INFO = {
   name: 'gemini-web-bot',
-  version: '0.3.0',
+  version: '0.4.0',
 }
 
 export const TOOLS = [
@@ -32,7 +32,7 @@ export const TOOLS = [
   {
     name: 'list_gemini_web_models',
     description:
-      'Inspect the live Gemini Web model picker menu and list all available models/modes for the current signed-in account (e.g., Auto, Hydrogen, Neon, Carbon, Pro, Flash), including which one is currently selected or disabled.',
+      'Inspect the live Gemini Web model picker menu and list all available models/modes for the current signed-in account, plus a dynamic semantic tierMap (@coding, @deep, @fast, @auto).',
     annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
@@ -70,7 +70,7 @@ export const TOOLS = [
         model: {
           type: 'string',
           description:
-            'Optional Gemini Web model/mode name to switch to before sending (e.g. "Carbon", "Neon", "Hydrogen", "Auto", or any name from list_gemini_web_models). Case-insensitive; fails closed if unavailable or disabled.',
+            'Optional Gemini Web model or future-proof semantic tier alias: "@coding" (coding & complex tasks), "@deep" (deep analysis/reasoning), "@fast" (everyday fast help), "@auto" (automatic), or any literal model name from list_gemini_web_models. Fails closed if unavailable or disabled.',
         },
         context_files: {
           type: 'array',

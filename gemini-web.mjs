@@ -692,8 +692,45 @@ export function inspectGeminiPage() {
 
 const PAGE_INSPECT_EXPR = `(${inspectGeminiPage.toString()})()`
 
-const AUTO_ALIASES = new Set(['auto', '自动', '自動', 'default'])
+const AUTO_ALIASES = new Set(['auto', '自动', '自動', 'default', '@auto', 'tier:auto'])
 const GENERIC_FAMILY_LABELS = new Set(['pro', 'flash', 'ultra', 'nano', 'thinking'])
+
+const EXPLICIT_TIER_ALIASES = new Map([
+  ['@auto', '@auto'],
+  ['tier:auto', '@auto'],
+  ['@fast', '@fast'],
+  ['@light', '@fast'],
+  ['@daily', '@fast'],
+  ['@quick', '@fast'],
+  ['tier:fast', '@fast'],
+  ['@deep', '@deep'],
+  ['@reasoning', '@deep'],
+  ['@think', '@deep'],
+  ['@analysis', '@deep'],
+  ['tier:deep', '@deep'],
+  ['@coding', '@coding'],
+  ['@code', '@coding'],
+  ['@complex', '@coding'],
+  ['@dev', '@coding'],
+  ['tier:coding', '@coding'],
+])
+
+const IMPLICIT_TIER_ALIASES = new Map([
+  ['fast', '@fast'],
+  ['light', '@fast'],
+  ['daily', '@fast'],
+  ['quick', '@fast'],
+  ['deep', '@deep'],
+  ['reasoning', '@deep'],
+  ['analysis', '@deep'],
+  ['coding', '@coding'],
+  ['code', '@coding'],
+  ['complex', '@coding'],
+])
+
+// Short-lived in-memory snapshot of the last read model menu (avoids redundant menu clicks for @tier)
+let cachedMenuSnapshot = null
+const MENU_CACHE_TTL_MS = 5 * 60 * 1000
 
 function normalizeToken(s) {
   return String(s || '')
@@ -702,12 +739,121 @@ function normalizeToken(s) {
     .replace(/\s+/g, ' ')
 }
 
+export function resolveSemanticTier(query, { allowImplicit = false } = {}) {
+  const q = normalizeToken(query)
+  if (!q) return null
+  if (AUTO_ALIASES.has(q)) return '@auto'
+  if (EXPLICIT_TIER_ALIASES.has(q)) return EXPLICIT_TIER_ALIASES.get(q)
+  if (allowImplicit && IMPLICIT_TIER_ALIASES.has(q)) return IMPLICIT_TIER_ALIASES.get(q)
+  return null
+}
+
+function isAutoOption(title, subtitle) {
+  return (
+    AUTO_ALIASES.has(title) ||
+    AUTO_ALIASES.has(subtitle) ||
+    /^(auto|自动|自動)\b/i.test(title) ||
+    /根据需求调整|根據需求調整|adjusts to your needs/i.test(`${title} ${subtitle}`)
+  )
+}
+
+export function matchSemanticTier(tier, options = []) {
+  if (!tier || !Array.isArray(options) || options.length === 0) {
+    return { matched: null, disabled: false, ambiguous: false, candidates: [], tier }
+  }
+
+  const scored = []
+  for (const opt of options) {
+    const title = normalizeToken(opt.title)
+    const subtitle = normalizeToken(opt.subtitle)
+    const autoOpt = isAutoOption(title, subtitle)
+    let score = 0
+
+    if (tier === '@auto') {
+      if (autoOpt) score += 10
+    } else if (!autoOpt) {
+      if (tier === '@fast') {
+        if (
+          /全天候|貼心協助|贴心协助|日常|快速|极速|極速|轻量|輕量|\b(everyday|all-day|all-around|fast|quick|daily|lightweight)\b/i.test(
+            title
+          )
+        ) {
+          score += 10
+        }
+        if (/\b(flash|lite|nano)\b/i.test(`${title} ${subtitle}`)) score += 4
+      } else if (tier === '@deep') {
+        if (
+          /深入分析|深度分析|深度思考|深度推理|复杂推理|複雜推理|推理与分析|推理與分析|\b(deep analysis|in-depth|deep think|deep research|reasoning)\b/i.test(
+            title
+          )
+        ) {
+          score += 10
+        }
+        if (/\b(thinking|deep think)\b/i.test(`${title} ${subtitle}`)) score += 4
+        if (/\bpro\b/i.test(subtitle)) score += 2
+      } else if (tier === '@coding') {
+        if (
+          /程式編寫|程式设计|程序设计|代码编写|代碼編寫|编程|編程|複雜任務|复杂任务|代码|代碼|\b(coding|code|programming|complex tasks?|software)\b/i.test(
+            title
+          )
+        ) {
+          score += 10
+        }
+        if (/\b(pro|ultra)\b/i.test(subtitle)) score += 2
+      }
+    }
+
+    if (score > 0) {
+      scored.push({ opt, score })
+    }
+  }
+
+  if (scored.length === 0) {
+    return { matched: null, disabled: false, ambiguous: false, candidates: [], tier }
+  }
+
+  scored.sort((a, b) => b.score - a.score)
+  const topScore = scored[0].score
+  const topHits = scored.filter((s) => s.score === topScore)
+
+  if (topHits.length > 1) {
+    return {
+      matched: null,
+      disabled: false,
+      ambiguous: true,
+      candidates: topHits.map((h) => h.opt.label),
+      tier,
+    }
+  }
+
+  const winner = topHits[0].opt
+  return {
+    matched: winner,
+    disabled: Boolean(winner.disabled),
+    ambiguous: false,
+    candidates: [winner.label],
+    tier,
+  }
+}
+
+export function buildTierMap(options = []) {
+  const map = {}
+  for (const tier of ['@auto', '@fast', '@deep', '@coding']) {
+    const res = matchSemanticTier(tier, options)
+    map[tier] = res.matched ? res.matched.label : null
+  }
+  return map
+}
+
 export function matchesCurrentModelLabel(requestedModel, currentModel) {
   const q = normalizeToken(requestedModel)
   const cur = normalizeToken(currentModel)
   if (!q || !cur) return false
   if (q === cur) return true
   if (AUTO_ALIASES.has(q) && AUTO_ALIASES.has(cur)) return true
+
+  // Never shortcut for non-auto semantic tier aliases without checking menu or fresh menu cache
+  if (q.startsWith('@') || q.startsWith('tier:')) return false
 
   // Never shortcut if the button only shows a generic family word like "Pro" or "Flash"
   // while the caller requested a specific version/variant like "2.5 Pro" vs "3.1 Pro" or "2.5 Flash Thinking".
@@ -728,6 +874,12 @@ export function matchModelOption(requestedModel, options = []) {
     return { matched: null, disabled: false, ambiguous: false, candidates: [] }
   }
 
+  // 0. Explicit semantic tier alias (@coding, @deep, @fast, @auto, tier:...)
+  const explicitTier = resolveSemanticTier(q, { allowImplicit: false })
+  if (explicitTier) {
+    return matchSemanticTier(explicitTier, options)
+  }
+
   const normalized = options.map((opt) => {
     const title = normalizeToken(opt.title)
     const subtitle = normalizeToken(opt.subtitle)
@@ -738,15 +890,14 @@ export function matchModelOption(requestedModel, options = []) {
     return { opt, title, subtitle, label, combined, shortSubtitle, shortTitle }
   })
 
-  // 1. Exact match on title / subtitle / short name / Auto bilingual alias
+  // 1. Exact match on title / subtitle / short name
   let hits = normalized.filter(
     (x) =>
       x.title === q ||
       x.subtitle === q ||
       x.shortSubtitle === q ||
       x.shortTitle === q ||
-      x.label === q ||
-      (AUTO_ALIASES.has(q) && (AUTO_ALIASES.has(x.title) || AUTO_ALIASES.has(x.subtitle)))
+      x.label === q
   )
 
   // 2. Word-boundary match (e.g. "carbon" inside "4 carbon", "2.5 pro" inside "gemini 2.5 pro")
@@ -759,6 +910,14 @@ export function matchModelOption(requestedModel, options = []) {
   // 3. Substring fallback across title + subtitle (supports CJK descriptions like "深入分析", "程式編寫")
   if (hits.length === 0) {
     hits = normalized.filter((x) => x.combined.includes(q))
+  }
+
+  // 4. Implicit semantic tier fallback (e.g. plain "coding", "deep", "fast" when no literal model has that name)
+  if (hits.length === 0) {
+    const implicitTier = resolveSemanticTier(q, { allowImplicit: true })
+    if (implicitTier) {
+      return matchSemanticTier(implicitTier, options)
+    }
   }
 
   if (hits.length === 0) {
@@ -958,6 +1117,10 @@ async function openAndReadModelOptions(cdp, signal = null) {
     if (opened.alreadyOpen) await sleep(200, signal)
   }
 
+  if (options.length > 0) {
+    cachedMenuSnapshot = { at: Date.now(), options }
+  }
+
   return { ok: options.length > 0, options }
 }
 
@@ -968,6 +1131,24 @@ async function selectModelInTab(cdp, requestedModel, currentModel, signal = null
 
   if (matchesCurrentModelLabel(requestedModel, currentModel)) {
     return { ok: true, switched: false, selectedModel: currentModel }
+  }
+
+  // Zero-click fast path for semantic tiers (@coding / @deep / @fast / @auto) when menu was recently inspected
+  const tier = resolveSemanticTier(requestedModel, { allowImplicit: true })
+  if (
+    tier &&
+    currentModel &&
+    cachedMenuSnapshot &&
+    Date.now() - cachedMenuSnapshot.at < MENU_CACHE_TTL_MS
+  ) {
+    const cachedHit = matchSemanticTier(tier, cachedMenuSnapshot.options)
+    if (
+      cachedHit.matched &&
+      !cachedHit.disabled &&
+      matchesCurrentModelLabel(cachedHit.matched.subtitle || cachedHit.matched.title, currentModel)
+    ) {
+      return { ok: true, switched: false, selectedModel: currentModel }
+    }
   }
 
   const menu = await openAndReadModelOptions(cdp, signal)
@@ -1142,6 +1323,7 @@ export async function listModels({ port = DEFAULT_CDP_PORT, tabId = null, signal
           authState: state.authState,
           url: state.url,
           currentModel: state.currentModel,
+          tierMap: buildTierMap(menu.options),
           models: menu.options.map((o) => ({
             title: o.title,
             subtitle: o.subtitle,

@@ -46,7 +46,7 @@ flowchart LR
 ## 核心特性
 
 * **真正的零依赖**：纯 ESM 脚本，直接跑在 Node.js `>= 22` 上，无需安装任何 npm 包或浏览器驱动。
-* **动态模型探测与自动切换**：提供 `list_gemini_web_models` 动态探测当前账号网页端可用模型（如 `Auto`、`Hydrogen`、`Neon`、`Carbon`、`Pro`、`Flash`），并在 `ask_gemini_web` 中通过 `model` 参数按需切换——已选中时不重复点击，目标模型不可用或被限流灰掉时直接报错不静默降级。
+* **动态模型探测与“免改名”语义档位别名**：提供 `list_gemini_web_models` 动态探测当前账号网页端可用模型及 `tierMap` 档位映射，在 `ask_gemini_web` 中既可传具体模型名，也可直接传语义档位别名（**`@coding`** / **`@deep`** / **`@fast`** / **`@auto`**）——以后即便 Google 把模型代号从 `Hydrogen` 换成 `Krypton` 也无需修改任何代码或 Bot 提示词。
 * **精准四态登录检测（防访客态误判）**：准确区分 `signed_in`（已登录账号）、`guest`（未登录但页面显示输入框和 `Sign in` 按钮）、`auth_wall`（跳转登录页）和 `captcha`（验证码拦截），绝不会在未登录访客态下白发请求。
 * **适配 Thinking 思考模型 + 高保真 Markdown 还原**：
   * 自动跳过 `<model-thoughts>` 思考过程块，只提取最终正文并等待完整生成。
@@ -98,7 +98,7 @@ node cli.mjs start-chrome
 ```bash
 node cli.mjs status
 node cli.mjs models
-node cli.mjs ask --model Carbon "请用一句话打个招呼，并给出一个 2 行的 Python hello world 代码块。"
+node cli.mjs ask --model @coding "请用一句话打个招呼，并给出一个 2 行的 Python hello world 代码块。"
 ```
 
 ---
@@ -142,9 +142,9 @@ node cli.mjs ask --model Carbon "请用一句话打个招呼，并给出一个 2
 | 工具名 | 只读 | 说明 |
 |---|---|---|
 | `gemini_web_status` | 是 | 检查 `127.0.0.1:9222` CDP 连接、当前标签页 URL、`authState`、`currentModel`（当前选中模型）、生成状态与剩余冷却时间。 |
-| `list_gemini_web_models` | 是 | 动态打开网页模型选择器，返回当前账号下所有可用模型/模式（含名称、描述、是否已选中、是否被禁用）。 |
+| `list_gemini_web_models` | 是 | 动态打开网页模型选择器，返回当前账号下所有可用模型/模式及自动识别的语义档位映射 `tierMap`（`@coding` / `@deep` / `@fast` / `@auto`）。 |
 | `start_gemini_web_chrome` | 否 | 启动（或在 macOS 窗口被关后重开）独立调试版 Chrome 并打开 `https://gemini.google.com/app`。 |
-| `ask_gemini_web` | 否 | 向 Gemini 网页端发送 `prompt`（可选 `model`、`context_files`、`new_chat`、`timeout_sec`、`tab_id`）并等待返回完整 Markdown 回复。 |
+| `ask_gemini_web` | 否 | 向 Gemini 网页端发送 `prompt`（可选 `model` 具体模型名或 `@coding`/`@deep`/`@fast`/`@auto` 档位别名、`context_files`、`new_chat`、`timeout_sec`、`tab_id`）并等待返回完整 Markdown 回复。 |
 | `get_gemini_web_last_reply` | 是 | 不发新消息，直接读取当前 Gemini 标签页的最新一条 Markdown 回复（适合超长生成超时后补抓）。 |
 | `list_gemini_web_tabs` | 是 | 列出调试版 Chrome 中当前打开的所有 `gemini.google.com` 标签页。 |
 

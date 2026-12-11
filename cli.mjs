@@ -10,14 +10,14 @@ import {
 } from './gemini-web.mjs'
 
 function usage() {
-  console.log(`gemini-web-bot v0.3.0 — Local Chrome CDP bridge for Gemini Web + Mira MCP
+  console.log(`gemini-web-bot v0.4.0 — Local Chrome CDP bridge for Gemini Web + Mira MCP
 
 Usage:
   gemini-web-bot start-chrome                      Launch or bring up isolated debug Chrome on 127.0.0.1:9222
   gemini-web-bot status                            Check CDP, login state, and currently selected model
-  gemini-web-bot models                            List available Gemini Web models/modes on current account
+  gemini-web-bot models                            List available Gemini Web models & semantic tierMap
   gemini-web-bot tabs                              List open gemini.google.com tabs
-  gemini-web-bot ask <prompt> [--model <name>] [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
+  gemini-web-bot ask <prompt> [--model <@coding|@deep|@fast|@auto|name>] [--new-chat] [--file <path>] [--timeout <sec>] [--allow-guest]
   gemini-web-bot last                              Fetch latest Markdown reply from active Gemini tab
   gemini-web-bot debug-dom                         Inspect DOM selectors on active Gemini tab
 `)

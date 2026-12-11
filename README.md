@@ -46,7 +46,7 @@ flowchart LR
 ## Key Features
 
 - **Zero Dependencies**: Pure ESM running directly on Node.js `>= 22` (`WebSocket` + `fetch` built in).
-- **Dynamic Model Discovery & Switching**: Inspect available Gemini Web models/modes live via `list_gemini_web_models` (e.g., `Auto`, `Hydrogen`, `Neon`, `Carbon`, `Pro`, `Flash`) and pass `model` on `ask_gemini_web` — skips clicking if already selected, and fails closed if a requested model is unavailable or rate-limited.
+- **Dynamic Model Discovery & Future-Proof Semantic Tiers**: Inspect available Gemini Web models/modes live via `list_gemini_web_models` (with automatic `tierMap`) and pass either a literal model name or a future-proof semantic tier alias (`@coding`, `@deep`, `@fast`, `@auto`) on `ask_gemini_web` — immune to Google renaming model codenames, skips clicking if already selected, and fails closed if unavailable or rate-limited.
 - **Accurate 4-State Auth Detection**: Distinguishes `signed_in`, `guest` (signed-out Gemini page where the input box is visible alongside a `Sign in` button), `auth_wall`, and `captcha` so you never accidentally burn prompts in Guest mode.
 - **Thinking-Model Safe & Clean Markdown Extraction**:
   - Skips `<model-thoughts>` reasoning blocks while waiting for the final answer.
@@ -98,7 +98,7 @@ An isolated Chrome window opens at `https://gemini.google.com/app` (profile stor
 ```bash
 node cli.mjs status
 node cli.mjs models
-node cli.mjs ask --model Carbon "Say hello in one sentence and show a 2-line Python example."
+node cli.mjs ask --model @coding "Say hello in one sentence and show a 2-line Python example."
 ```
 
 ---
@@ -142,9 +142,9 @@ To set up a dedicated **Gemini Bot Assistant** in Mira Channels, see **[`docs/mi
 | Tool | Read-Only | Description |
 |---|---|---|
 | `gemini_web_status` | Yes | Checks CDP reachability (`127.0.0.1:9222`), active tab URL, `authState` (`signed_in` / `guest` / `auth_wall` / `captcha`), `currentModel`, generation status, and cooldown timer. |
-| `list_gemini_web_models` | Yes | Opens the live Gemini Web model picker menu and lists all available models/modes (`title`, `subtitle`, `selected`, `disabled`) for the current account. |
+| `list_gemini_web_models` | Yes | Opens the live Gemini Web model picker menu and returns all available models/modes (`title`, `subtitle`, `selected`, `disabled`) plus a dynamic semantic `tierMap` (`@coding`, `@deep`, `@fast`, `@auto`). |
 | `start_gemini_web_chrome` | No | Launches (or restores a window for) the isolated debug Chrome at `https://gemini.google.com/app`. |
-| `ask_gemini_web` | No | Sends `prompt` (plus optional `model`, `context_files`, `new_chat`, `timeout_sec`, `tab_id`) to Gemini Web and returns the complete Markdown reply. |
+| `ask_gemini_web` | No | Sends `prompt` (plus optional `model` name or `@coding`/`@deep`/`@fast`/`@auto` tier alias, `context_files`, `new_chat`, `timeout_sec`, `tab_id`) to Gemini Web and returns the complete Markdown reply. |
 | `get_gemini_web_last_reply` | Yes | Reads the latest Markdown reply from the active Gemini tab without sending a new prompt (handy if a very long answer timed out). |
 | `list_gemini_web_tabs` | Yes | Lists open `gemini.google.com` tabs in the debug Chrome. |
 

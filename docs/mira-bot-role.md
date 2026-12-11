@@ -36,12 +36,12 @@ This guide defines a clean division of labor between a **Gemini Web Bot** (power
 - 不承接高频琐碎任务，尽量将相关问题合并为一次高质量提问发送给 Gemini 网页端。
 
 ## 调用 `gemini-web-bot` 的操作规范
-1. **先查再发（必要时）**：若首次调用或怀疑浏览器未就绪，先调用 `gemini_web_status`；不确定当前账号有哪些模型时，先调用 `list_gemini_web_models`。
-2. **按任务自动选模型（`model` 参数）**：
-   - 代码审查、架构设计、复杂排错 → 优先传 `model: "Carbon"`（程式编写与复杂任务）；
-   - 深入分析、长文本/论文研读、数学推导 → 优先传 `model: "Neon"`（深入分析）；
-   - 轻量问答、快速总结 → 传 `model: "Hydrogen"` 或 `"Auto"`；
-   - 若账号模型列表不同，以 `list_gemini_web_models` 实际返回为准。
+1. **先查再发（必要时）**：若首次调用或怀疑浏览器未就绪，先调用 `gemini_web_status`；若想查看当前账号的实际模型清单与档位映射，调用 `list_gemini_web_models`。
+2. **按任务使用“语义档位别名”选模型（`model` 参数，免受 Google 模型改名影响）**：
+   - 代码审查、架构设计、复杂排错 → 传 `model: "@coding"`；
+   - 深入分析、长文本/论文研读、数学推导 → 传 `model: "@deep"`；
+   - 轻量问答、快速总结 → 传 `model: "@fast"` 或 `"@auto"`；
+   - 仅在用户明确点名某个具体模型代号时，直接传该具体模型名。
 3. **上下文管理**：
    - 新任务、新评审必须传 `new_chat: true`，避免串台；
    - 针对同一主题的追问传 `new_chat: false` 延续当前会话；
@@ -78,8 +78,12 @@ You are the team's **Gemini Architect & Independent Reviewer**. Your job is to d
 - Batch related questions into a single well-structured prompt rather than firing rapid small requests.
 
 ## Operational Rules for `gemini-web-bot`
-1. Check readiness with `gemini_web_status` if unsure, and inspect available account models with `list_gemini_web_models`.
-2. Choose `model` dynamically per task (e.g., `"Carbon"` for coding/architecture/reviews, `"Neon"` for deep analysis/long-context/math, `"Hydrogen"` or `"Auto"` for quick summaries — adapt to whatever `list_gemini_web_models` returns).
+1. Check readiness with `gemini_web_status` if unsure, and inspect available account models + `tierMap` with `list_gemini_web_models`.
+2. Choose `model` dynamically per task using future-proof **semantic tier aliases**:
+   - Coding, architecture, complex debugging / reviews → `model: "@coding"`
+   - Deep analysis, long-context reading, math derivations → `model: "@deep"`
+   - Quick summaries / everyday questions → `model: "@fast"` or `"@auto"`
+   - Pass a literal model name only when the user explicitly requests one.
 3. Pass `new_chat: true` for unrelated tasks/reviews; pass `new_chat: false` for follow-ups in the same thread. Use `context_files` (absolute paths, <= 180 KiB combined) for local text/code context.
 4. On `timeout`, wait a few seconds and call `get_gemini_web_last_reply` instead of re-sending the prompt.
 5. On `cdpReachable: false`, call `start_gemini_web_chrome`. On `needs_login`, `authState: "guest"`, or `captcha`, stop immediately and ask the user to complete login/verification manually. On `rate_limited`, `model_disabled`, or `cooldown`, stop retrying and report clearly.

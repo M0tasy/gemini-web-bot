@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import {
   buildPromptWithContext,
+  buildTierMap,
   isSensitiveFilePath,
   matchModelOption,
   matchesCurrentModelLabel,
@@ -81,6 +82,42 @@ test('matchesCurrentModelLabel and matchModelOption match English, CJK, disabled
   assert.equal(amb.candidates.length, 4)
 })
 
+test('Semantic tier aliases (@coding, @deep, @fast, @auto) survive Google model renames (e.g. Hydrogen -> Krypton) and EN/CJK menus', () => {
+  // Simulate Google retiring Hydrogen/Neon/Carbon and launching Krypton/Argon/Silicon
+  const renamedMenu = [
+    { index: 0, testId: 'opt-auto', title: '自動', subtitle: '根據需求調整回覆', label: '自動 (根據需求調整回覆)', selected: false, disabled: false },
+    { index: 1, testId: 'opt-k', title: '全天候貼心協助', subtitle: '4 Krypton', label: '全天候貼心協助 (4 Krypton)', selected: false, disabled: false },
+    { index: 2, testId: 'opt-a', title: '深入分析', subtitle: '4 Argon', label: '深入分析 (4 Argon)', selected: true, disabled: false },
+    { index: 3, testId: 'opt-s', title: '程式編寫與複雜任務', subtitle: '4 Silicon', label: '程式編寫與複雜任務 (4 Silicon)', selected: false, disabled: false },
+  ]
+
+  assert.equal(matchModelOption('@auto', renamedMenu).matched?.testId, 'opt-auto')
+  assert.equal(matchModelOption('@fast', renamedMenu).matched?.testId, 'opt-k')
+  assert.equal(matchModelOption('@deep', renamedMenu).matched?.testId, 'opt-a')
+  assert.equal(matchModelOption('@coding', renamedMenu).matched?.testId, 'opt-s')
+  // Implicit fallback without '@' when no literal model has that name
+  assert.equal(matchModelOption('coding', renamedMenu).matched?.testId, 'opt-s')
+  assert.equal(matchModelOption('fast', renamedMenu).matched?.testId, 'opt-k')
+  assert.equal(matchModelOption('deep', renamedMenu).matched?.testId, 'opt-a')
+
+  const tierMap = buildTierMap(renamedMenu)
+  assert.deepEqual(tierMap, {
+    '@auto': '自動 (根據需求調整回覆)',
+    '@fast': '全天候貼心協助 (4 Krypton)',
+    '@deep': '深入分析 (4 Argon)',
+    '@coding': '程式編寫與複雜任務 (4 Silicon)',
+  })
+
+  // Also test English public 2-tier menu (2.5 Flash + 2.5 Pro)
+  const enMenu = [
+    { index: 0, testId: 'en-f', title: 'Fast all-around help', subtitle: '2.5 Flash', label: 'Fast all-around help (2.5 Flash)', selected: true, disabled: false },
+    { index: 1, testId: 'en-p', title: 'Reasoning, math & code', subtitle: '2.5 Pro', label: 'Reasoning, math & code (2.5 Pro)', selected: false, disabled: false },
+  ]
+  assert.equal(matchModelOption('@fast', enMenu).matched?.testId, 'en-f')
+  assert.equal(matchModelOption('@deep', enMenu).matched?.testId, 'en-p')
+  assert.equal(matchModelOption('@coding', enMenu).matched?.testId, 'en-p')
+})
+
 test('MCP handler supports initialize, tools/list, list_gemini_web_models, model arg, batch, and cancellation', async () => {
   let receivedSignal = null
   let receivedModel = null
@@ -132,7 +169,7 @@ test('MCP handler supports initialize, tools/list, list_gemini_web_models, model
     params: { protocolVersion: '2024-11-05' },
   })
   assert.equal(initRes.result.serverInfo.name, 'gemini-web-bot')
-  assert.equal(initRes.result.serverInfo.version, '0.3.0')
+  assert.equal(initRes.result.serverInfo.version, '0.4.0')
 
   // Batch request support (used by Mira's gemini-schema.cjs wrapper)
   const batchRes = await handle([
